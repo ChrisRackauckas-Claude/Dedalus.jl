@@ -66,7 +66,7 @@ using LinearAlgebra: I
         f = Field(d, dtype = T)
         f["g"] = 1
         g = evaluate(Convert(f, b))
-        @test isapprox(g["g"], f["g"] .+ zero(g["g"]), atol = 1.0e-12)
+        @test all(isapprox.(g["g"], f["g"]; atol = 1.0e-12))
     end
 
     @testset "convert scalar $bname Nphi=$Nphi Nr=$Nr k=$k dealias=$dealias T=$T layout=$layout" for

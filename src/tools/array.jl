@@ -128,10 +128,13 @@ end
     component_view(A::AbstractArray, i::CartesianIndex) -> SubArray
 
 View of the tensor component `i` of `A`: the leading `length(i)` dimensions
-are indexed by `i` and all remaining (spatial) dimensions are kept.
+are indexed by `i` and all remaining (spatial) dimensions are kept. For a
+scalar (`i` is `CartesianIndex{0}`) this is a view of the whole array.
 """
 component_view(A::AbstractArray, i::CartesianIndex) =
     view(A, Tuple(i)..., ntuple(_ -> Colon(), ndims(A) - length(i))...)
+component_view(A::AbstractArray, i::Integer) =
+    view(A, i, ntuple(_ -> Colon(), ndims(A) - 1)...)
 
 # ---------------------------------------------------------------------------
 # zeros_with_pattern
@@ -838,6 +841,7 @@ end
 # ---------------------------------------------------------------------------
 
 export interleaved_view,
+    component_view,
     reshape_vector,
     axindex,
     axslice,
