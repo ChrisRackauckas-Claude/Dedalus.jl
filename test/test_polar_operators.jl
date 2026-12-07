@@ -4,7 +4,7 @@ radial/azimuthal component."""
 
 using Test
 using Dedalus
-using LinearAlgebra: I, norm
+using LinearAlgebra: I
 
 @testset "Polar Operators" begin
 
@@ -57,6 +57,7 @@ using LinearAlgebra: I, norm
 
     # Annulus transforms act on g = (r / dR)^k f, so a rounding error of eps * max|g|
     # returns to f multiplied by (dR / r)^k. Disk transforms have no such factor.
+    # Tests hold the 2-norm of a whole error array to the largest pointwise bound.
     rounding(b::DiskBasis, k, r, fg, r_out) = zero(r_out)
     rounding(b::AnnulusBasis, k, r, fg, r_out) =
         eps() * maximum(abs, (r ./ b.dR) .^ k .* fg) .* (b.dR ./ r_out) .^ k
@@ -350,7 +351,7 @@ using LinearAlgebra: I, norm
         f["g"] = @. r^2 + x
         hg = @. r^2
         # Forward and backward radial transforms are two Nr-term sums
-        tol = max(1.0e-10, 2 * 10 * norm(rounding(b, k, r, f["g"], r)))
+        tol = max(1.0e-10, 2 * 10 * maximum(rounding(b, k, r, f["g"], r)))
         @test isapprox(evaluate(average(f, c.coords[1]))["g"], hg, atol = tol)
     end
 
@@ -506,8 +507,8 @@ using LinearAlgebra: I, norm
         x_i, y_i = cartesian(PolarCoordinates, phi_arr, r)
         ex, ey = unit_vectors(phi_arr, r)
         vg = padlead(12 .* x_i .^ 2, 2) .* outer2(ex, ex) .+ padlead(24 .* y_i .^ 2, 2) .* outer2(ey, ey)
-        err = markov2(8) .* padlead(rounding(b, k + 2, r, f["g"], r), 2) .+ zero(vg)
-        @test isapprox(evaluate(interpolate(T_field; phi = phi_i))["g"], vg, atol = max(1.0e-10, norm(err)))
+        tol = max(1.0e-10, markov2(8) * maximum(rounding(b, k + 2, r, f["g"], r)))
+        @test isapprox(evaluate(interpolate(T_field; phi = phi_i))["g"], vg, atol = tol)
     end
 
     # ---- Interpolate radius tests (tensor) ----
@@ -528,8 +529,8 @@ using LinearAlgebra: I, norm
         x_i, y_i = cartesian(PolarCoordinates, phi, r_arr)
         ex, ey = unit_vectors(phi, r_arr)
         vg = padlead(12 .* x_i .^ 2, 2) .* outer2(ex, ex) .+ padlead(24 .* y_i .^ 2, 2) .* outer2(ey, ey)
-        err = markov2(8) .* padlead(rounding(b, k + 2, r, f["g"], r_arr), 2) .+ zero(vg)
-        @test isapprox(evaluate(interpolate(T_field; r = r_i))["g"], vg, atol = max(1.0e-10, norm(err)))
+        tol = max(1.0e-10, markov2(8) * maximum(rounding(b, k + 2, r, f["g"], r_arr)))
+        @test isapprox(evaluate(interpolate(T_field; r = r_i))["g"], vg, atol = tol)
     end
 
     # ---- Interpolate at a point (both coordinates) ----
