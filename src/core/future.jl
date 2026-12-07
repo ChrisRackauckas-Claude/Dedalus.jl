@@ -305,6 +305,13 @@ function evaluate_future(f::AbstractFuture; id = nothing, force::Bool = true)::U
         return nothing
     end
 
+    any(_is_fixed_azimuth, f.args) && throw(
+        ArgumentError(
+            "cannot operate on values interpolated at a fixed azimuth: they have no polar " *
+                "coefficients; apply other operators before the azimuthal interpolation"
+        )
+    )
+
     # Check conditions unless forcing evaluation
     if force
         enforce_conditions(f)

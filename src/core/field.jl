@@ -1265,7 +1265,7 @@ Copy data over constant distributed dimensions for arithmetic broadcasting.
 """
 function broadcast_ghosts(f::Field, output_nonconst_dims)
     self_const_dims = collect(domain_constant(f.domain))
-    distributed = .!_get_layout(f).local_flags
+    distributed = .!_get_layout(f).local
     broadcast_dims = output_nonconst_dims .& self_const_dims
     deploy_dims_ext = broadcast_dims .& distributed
     deploy_dims = deploy_dims_ext[distributed]

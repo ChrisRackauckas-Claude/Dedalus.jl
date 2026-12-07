@@ -4,7 +4,7 @@ radial/azimuthal component."""
 
 using Test
 using Dedalus
-using LinearAlgebra: I
+using LinearAlgebra: I, norm
 
 @testset "Polar Operators" begin
 
@@ -52,6 +52,26 @@ using LinearAlgebra: I
         x, y = cartesian(PolarCoordinates, phi, r)
         return c, d, b, phi, r, x, y
     end
+
+    # ---- Rounding bounds ----
+
+    # Annulus transforms act on g = (r / dR)^k f, so a rounding error of eps * max|g|
+    # returns to f multiplied by (dR / r)^k. Disk transforms have no such factor.
+    rounding(b::DiskBasis, k, r, fg, r_out) = zero(r_out)
+    rounding(b::AnnulusBasis, k, r, fg, r_out) =
+        eps() * maximum(abs, (r ./ b.dR) .^ k .* fg) .* (b.dR ./ r_out) .^ k
+
+    # The same error integrated over the domain
+    integral_rounding(b::DiskBasis, r, fg) = 0.0
+    function integral_rounding(b::AnnulusBasis, r, fg)
+        r0, r1 = b.radii
+        moment = b.k == 2 ? log(r1 / r0) : (r1^(2 - b.k) - r0^(2 - b.k)) / (2 - b.k)
+        return eps() * maximum(abs, (r ./ b.dR) .^ b.k .* fg) * 2 * pi * b.dR^b.k * moment
+    end
+
+    # V. A. Markov: a second radial derivative amplifies an error in a degree-n
+    # polynomial by at most n^2 (n^2 - 1) / 3 * (2 / width)^2.
+    markov2(Nr) = (Nr - 1)^2 * ((Nr - 1)^2 - 1) / 3 * (2 / (radii_annulus[2] - radii_annulus[1]))^2
 
     # ---- Convert tests ----
 
@@ -329,9 +349,9 @@ using LinearAlgebra: I
         preset_scales!(f, dealias)
         f["g"] = @. r^2 + x
         hg = @. r^2
-        # rtol: the annulus k = 5 transform alone round-trips these fields with
-        # ~1e-11 relative error, from the (dR / r)^k factor near the inner radius.
-        @test isapprox(evaluate(average(f, c.coords[1]))["g"], hg, atol = 1.0e-10, rtol = 1.0e-10)
+        # Forward and backward radial transforms are two Nr-term sums
+        tol = max(1.0e-10, 2 * 10 * norm(rounding(b, k, r, f["g"], r)))
+        @test isapprox(evaluate(average(f, c.coords[1]))["g"], hg, atol = tol)
     end
 
     # ---- Integrate tests ----
@@ -353,8 +373,11 @@ using LinearAlgebra: I
             r_inner, r_outer = radii_annulus
         end
         hg = 2 * pi * (r_outer^(2 + 2 * n) - r_inner^(2 + 2 * n)) / (2 + 2 * n)
-        @test isapprox(only(evaluate(integrate(f, c))["g"]), hg, atol = 1.0e-10, rtol = 1.0e-10)
-        @test isapprox(only(evaluate(average(f, c))["g"]), hg / (pi * (r_outer^2 - r_inner^2)), atol = 1.0e-10, rtol = 1.0e-10)
+        area = pi * (r_outer^2 - r_inner^2)
+        # Forward radial transform and quadrature are two Nr-term sums
+        err = 2 * 10 * integral_rounding(b, r, f["g"])
+        @test isapprox(only(evaluate(integrate(f, c))["g"]), hg, atol = max(1.0e-10, err))
+        @test isapprox(only(evaluate(average(f, c))["g"]), hg / area, atol = max(1.0e-10, err / area))
     end
 
     # Exact integral of the m = 0 radial mode n of an annulus basis, and the
@@ -483,8 +506,8 @@ using LinearAlgebra: I
         x_i, y_i = cartesian(PolarCoordinates, phi_arr, r)
         ex, ey = unit_vectors(phi_arr, r)
         vg = padlead(12 .* x_i .^ 2, 2) .* outer2(ex, ex) .+ padlead(24 .* y_i .^ 2, 2) .* outer2(ey, ey)
-        # rtol: the annulus Hessian field itself carries ~1e-12 relative grid error.
-        @test isapprox(evaluate(interpolate(T_field; phi = phi_i))["g"], vg, atol = 1.0e-10, rtol = 1.0e-10)
+        err = markov2(8) .* padlead(rounding(b, k + 2, r, f["g"], r), 2) .+ zero(vg)
+        @test isapprox(evaluate(interpolate(T_field; phi = phi_i))["g"], vg, atol = max(1.0e-10, norm(err)))
     end
 
     # ---- Interpolate radius tests (tensor) ----
@@ -505,8 +528,8 @@ using LinearAlgebra: I
         x_i, y_i = cartesian(PolarCoordinates, phi, r_arr)
         ex, ey = unit_vectors(phi, r_arr)
         vg = padlead(12 .* x_i .^ 2, 2) .* outer2(ex, ex) .+ padlead(24 .* y_i .^ 2, 2) .* outer2(ey, ey)
-        # rtol: the annulus Hessian field itself carries ~1e-12 relative grid error.
-        @test isapprox(evaluate(interpolate(T_field; r = r_i))["g"], vg, atol = 1.0e-10, rtol = 1.0e-10)
+        err = markov2(8) .* padlead(rounding(b, k + 2, r, f["g"], r_arr), 2) .+ zero(vg)
+        @test isapprox(evaluate(interpolate(T_field; r = r_i))["g"], vg, atol = max(1.0e-10, norm(err)))
     end
 
     # ---- Interpolate at a point (both coordinates) ----
@@ -525,6 +548,7 @@ using LinearAlgebra: I
         vg = 4 * x_i^3 .* ex .+ 8 * y_i^3 .* ey
         @test isapprox(only(evaluate(interpolate(f; phi = phi_i, r = r_i))["g"]), hg, atol = 1.0e-10)
         @test isapprox(only(evaluate(interpolate(f; r = r_i, phi = phi_i))["g"]), hg, atol = 1.0e-10)
+        @test isapprox(only(evaluate(f(phi = phi_i, r = r_i))["g"]), hg, atol = 1.0e-10)
         @test isapprox(evaluate(interpolate(u; phi = phi_i, r = r_i))["g"], vg, atol = 1.0e-10)
         @test isapprox(evaluate(interpolate(u; r = r_i, phi = phi_i))["g"], vg, atol = 1.0e-10)
         @test_throws ArgumentError Interpolate(Interpolate(f, c.coords[1], phi_i), c.coords[2], r_i)

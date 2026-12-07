@@ -1037,10 +1037,12 @@ position at which to evaluate along it, as in `interpolate(f; ...)`.
 """
 (f::AbstractOperand)(; kw...) = interpolate(f; kw...)
 
-_is_azimuth_locked(arg) = arg isa LockedField || (arg isa AbstractFuture && future_type(arg) === LockedField)
-
 _interpolates_polar_azimuth(op::Interpolate) =
     op.input_basis isa PolarBasis && op.coord == get_coords(op.input_basis.coordsys)[1]
+
+_is_fixed_azimuth(arg) = arg isa LockedField && get(arg._cache, :fixed_azimuth, false)
+
+_is_azimuth_locked(arg) = _is_fixed_azimuth(arg) || (arg isa Interpolate && _interpolates_polar_azimuth(arg))
 
 # Values at a fixed azimuth are not an axisymmetric field, so they stay in grid space.
 future_type(op::Interpolate) = _interpolates_polar_azimuth(op) ? LockedField : Field
@@ -1124,7 +1126,10 @@ end
 function _operate_polar_azimuth_interpolate!(op, out)::Nothing
     arg = op.args[1]
     preset_layout!(out, arg.layout)
-    out isa LockedField && lock_axis_to_grid!(out, op.first_axis)
+    if out isa LockedField
+        lock_axis_to_grid!(out, op.first_axis)
+        out._cache[:fixed_azimuth] = true
+    end
     data_axis = op.first_axis + length(arg.tensorsig)
     A = _polar_azimuth_interpolation_vector(
         op.input_basis, op.dist, arg.scales[op.first_axis], op.position
