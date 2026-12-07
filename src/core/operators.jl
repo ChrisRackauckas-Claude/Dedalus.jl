@@ -31,6 +31,10 @@ abstract type SpectralOperator1D <: SpectralOperator end
 """Abstract base for nonlinear operators."""
 abstract type NonlinearOperator <: AbstractOperator end
 
+# Operators evaluate to plain fields, except layout-locking operators.
+future_type(::AbstractOperator) = Field
+
+
 # ============================================================================
 # AbstractField (requested by code review)
 # ============================================================================
@@ -90,7 +94,8 @@ end
     replace_operand(op::AbstractLinearOperator, old, new_val)
 
 Replace `old` within the operator's operand and rebuild via `new_operand`,
-keeping `args` consistent with the original operand.
+keeping `args` consistent with the original operand. If `old` is a type
+matching the operator itself, `new_val` is applied to the replaced operand.
 """
 function replace_operand(op::AbstractLinearOperator, old, new_val)
     op == old && return new_val
@@ -110,6 +115,44 @@ function replace_dict(op::AbstractLinearOperator, subs::AbstractDict)
     operand = replace_dict(operator_operand(op), subs)
     typeof(op) in keys(subs) && return subs[typeof(op)](operand)
     return new_operand(op, operand)
+end
+
+"""
+    require_linearity(op::AbstractLinearOperator, vars...; kw...)
+
+Require the expression to be linear in the specified variables.
+A linear operator is linear exactly when its operand is.
+"""
+function require_linearity(op::AbstractLinearOperator, vars...; kw...)
+    return require_linearity(operator_operand(op), vars...; kw...)
+end
+
+"""
+    require_first_order(op::AbstractLinearOperator, ops...; kw...)
+
+Require the expression to be maximally first order in the specified
+operators. If the operator itself is one of `ops`, its operand must not
+contain `ops`.
+"""
+function require_first_order(
+        op::AbstractLinearOperator, ops...;
+        self_name = nothing, ops_name = nothing,
+        error_type = AssertionError
+    )
+    operand = operator_operand(op)
+    if any(T -> isa(T, DataType) && isa(op, T), ops)
+        if has_operand(operand, ops...)
+            self_name === nothing && (self_name = string(op))
+            ops_name === nothing && (ops_name = [string(o) for o in ops])
+            throw(error_type("$(self_name) must be first-order in $(ops_name)."))
+        end
+    else
+        require_first_order(
+            operand, ops...;
+            self_name = self_name, ops_name = ops_name, error_type = error_type
+        )
+    end
+    return nothing
 end
 
 """
@@ -211,46 +254,6 @@ function sym_diff(op::AbstractLinearOperator, var)
     return new_operand(op, sym_diff(operator_operand(op), var))
 end
 
-"""
-    require_linearity(op::AbstractLinearOperator, vars...; kw...)
-
-Require expression to be linear in specified variables.
-Default delegates to operand.
-"""
-function require_linearity(op::AbstractLinearOperator, vars...; kw...)
-    return require_linearity(operator_operand(op), vars...; kw...)
-end
-
-"""
-    require_first_order(op::AbstractLinearOperator, ops...; kw...)
-
-Require expression to be maximally first order in specified operators.
-If the operator itself is one of `ops`, the operand must not contain `ops`.
-Default delegates to operand.
-"""
-function require_first_order(
-        op::AbstractLinearOperator, ops...;
-        self_name = nothing, ops_name = nothing,
-        error_type = AssertionError
-    )
-    op_types = [o for o in ops if o isa DataType]
-    operand = operator_operand(op)
-    if any(T -> op isa T, op_types)
-        if has_operand(operand, ops...)
-            if self_name === nothing
-                self_name = string(op)
-            end
-            if ops_name === nothing
-                ops_name = [string(o) for o in ops]
-            end
-            throw(error_type("$(self_name) must be first-order in $(ops_name)."))
-        end
-    else
-        require_first_order(operand, ops...; self_name = self_name, ops_name = ops_name, error_type = error_type)
-    end
-    return nothing
-end
-
 # ============================================================================
 # Common interface methods for NonlinearOperator types
 # ============================================================================
@@ -268,12 +271,8 @@ function require_linearity(
         allow_affine::Bool = false, self_name = nothing,
         vars_name = nothing, error_type = AssertionError
     )
-    if self_name === nothing
-        self_name = string(op)
-    end
-    if vars_name === nothing
-        vars_name = [string(v) for v in vars]
-    end
+    self_name === nothing && (self_name = string(op))
+    vars_name === nothing && (vars_name = [string(v) for v in vars])
     if has_operand(op, vars...)
         throw(error_type("$(self_name) is nonlinear in $(vars_name)."))
     elseif !allow_affine
@@ -763,6 +762,9 @@ function Convert(arg, output_basis; out = nothing)
     dist = arg.dist
     coords = basis_coordsys(output_basis)
     input_basis = get_basis(arg.domain, coords)
+    if input_basis === output_basis
+        return arg
+    end
     first_axis = get_basis_axis(dist, output_basis)
     last_axis = first_axis + get_dim(output_basis) - 1
     new_domain = substitute_basis(arg.domain, input_basis, output_basis)
@@ -781,7 +783,7 @@ function check_conditions(op::Convert)
     arg = op.args[1]
     last_axis = op.last_axis
     last_is_coeff = !arg.layout.grid_space[last_axis]
-    last_is_local = arg.layout.local[last_axis]
+    last_is_local = arg.layout.local_flags[last_axis]
     if last_is_coeff && op.subaxis_coupling[end]
         return last_is_local
     end
@@ -906,7 +908,9 @@ function check_conditions(op::Differentiate)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.last_axis]
+    last = op.last_axis
+    return !arg.layout.grid_space[last] &&
+        (!op.subaxis_coupling[end] || arg.layout.local_flags[last])
 end
 
 function enforce_conditions(op::Differentiate)
@@ -996,18 +1000,41 @@ function Interpolate(arg, coord, position; out = nothing)
     )
 end
 
+function Base.string(op::Interpolate)
+    operand = string(only(op.original_args))
+    return "$operand($(op.coord)=$(op.position))"
+end
+
+"""
+    (f::AbstractOperand)(; coord=position, ...)
+
+Interpolate an operand at fixed coordinate positions, e.g. `u(x = 0)`
+or `u(x = 0, y = 0)`. Each keyword names a coordinate and gives the
+position at which to evaluate along it.
+"""
+function (f::AbstractOperand)(; kw...)
+    result = f
+    for (coord, position) in kw
+        result = Interpolate(result, coord, position)
+    end
+    return result
+end
+
 function check_conditions(op::Interpolate)
     arg = op.args[1]
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.last_axis]
+    last = op.last_axis
+    return !arg.layout.grid_space[last] &&
+        (!op.subaxis_coupling[end] || arg.layout.local_flags[last])
 end
 
 function enforce_conditions(op::Interpolate)
     arg = op.args[1]
     return if isa(arg, Field)
         require_coeff_space!(arg, op.last_axis)
+        require_local!(arg, op.last_axis)
     end
 end
 
@@ -1099,7 +1126,9 @@ function check_conditions(op::Integrate)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.last_axis]
+    last = op.last_axis
+    return !arg.layout.grid_space[last] &&
+        (!op.subaxis_coupling[end] || arg.layout.local_flags[last])
 end
 
 function enforce_conditions(op::Integrate)
@@ -1204,7 +1233,9 @@ function check_conditions(op::Average)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.last_axis]
+    last = op.last_axis
+    return !arg.layout.grid_space[last] &&
+        (!op.subaxis_coupling[end] || arg.layout.local_flags[last])
 end
 
 function enforce_conditions(op::Average)
@@ -1312,7 +1343,9 @@ function check_conditions(op::Lift)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.last_axis]
+    last = op.last_axis
+    return !arg.layout.grid_space[last] &&
+        (!op.subaxis_coupling[end] || arg.layout.local_flags[last])
 end
 
 function enforce_conditions(op::Lift)
@@ -2309,6 +2342,9 @@ end
 
 # Laplacian dispatch moved to end of file (after all operator types defined)
 
+future_type(::GridOperator) = LockedField
+future_type(::CoeffOperator) = LockedField
+
 """Lock field to grid space."""
 grid_op(field) = GridOperator(field)
 
@@ -2464,12 +2500,9 @@ differentiate(arg, coord) = Differentiate(arg, coord)
 # Stubs for subsystem/solver wiring
 # ============================================================================
 
-function local_groupset_slices(layout, group, domain; scales = 1)
-    return (Colon(),)
-end
 
 function basis_matrix_dependence(basis, axis)
-    return false
+    return matrix_dependence(basis, axis)
 end
 
 # ============================================================================
@@ -3582,7 +3615,7 @@ function operate(op::SphericalTransposeComponents, out)::Nothing
         if length(out.data) > 0
             out.data .= operand.data
             radial_basis = op.radial_basis
-            ell_maps_val = ell_maps(op.input_basis, op.dist)
+            ell_maps_val = _ell_blocks(op.input_basis, op.dist)
             backward_regularity_recombination!(radial_basis, operand.tensorsig, radius_axis, out.data; ell_maps = ell_maps_val)
             out.data .= permutedims(out.data, collect(op.new_axis_order))
             forward_regularity_recombination!(radial_basis, operand.tensorsig, radius_axis, out.data; ell_maps = ell_maps_val)
@@ -4328,7 +4361,7 @@ function check_conditions(op::MulCosine)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::MulCosine)
@@ -4431,7 +4464,7 @@ function check_conditions(op::PolarGradient)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::PolarGradient)
@@ -4551,7 +4584,7 @@ function check_conditions(op::PolarDivergence)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::PolarDivergence)
@@ -4668,7 +4701,7 @@ function check_conditions(op::PolarLaplacian)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::PolarLaplacian)
@@ -5262,9 +5295,17 @@ function operate(op::SphericalEllOperator, out)::Nothing
     for idx_in in CartesianIndices(size(R_in))
         regindex_in = Tuple(idx_in)
         for regindex_out_val in regindex_out(op, regindex_in)
-            @inbounds comp_in = operand.data[regindex_in...]
-            @inbounds comp_out = out.data[regindex_out_val...]
-            for (ell, m_ind, ell_ind) in ell_maps(basis, op.dist)
+            @inbounds comp_in = isempty(regindex_in) ? operand.data : view(
+                    operand.data,
+                    regindex_in...,
+                    ntuple(_ -> Colon(), ndims(operand.data) - length(regindex_in))...
+                )
+            @inbounds comp_out = isempty(regindex_out_val) ? out.data : view(
+                    out.data,
+                    regindex_out_val...,
+                    ntuple(_ -> Colon(), ndims(out.data) - length(regindex_out_val))...
+                )
+            for (ell, m_ind, ell_ind) in _ell_blocks(basis, op.dist)
                 allowed_in = regularity_allowed(radial_basis, ell, regindex_in)
                 allowed_out = regularity_allowed(radial_basis, ell, regindex_out_val)
                 if allowed_in && allowed_out
@@ -5500,7 +5541,7 @@ function check_conditions(op::SphericalGradient)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::SphericalGradient)
@@ -5627,7 +5668,7 @@ function check_conditions(op::SphericalDivergence)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::SphericalDivergence)
@@ -5774,7 +5815,7 @@ function check_conditions(op::SphericalCurl)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::SphericalCurl)
@@ -5880,7 +5921,7 @@ function operate(op::SphericalCurl, out)::Nothing
         for regindex_out_val in regindex_out(op, regindex_in)
             @inbounds comp_in = operand.data[regindex_in...]
             @inbounds comp_out = out.data[regindex_out_val...]
-            for (ell, m_ind, ell_ind) in ell_maps(input_basis, op.dist)
+            for (ell, m_ind, ell_ind) in _ell_blocks(input_basis, op.dist)
                 allowed_in = regularity_allowed(radial_basis, ell, regindex_in)
                 allowed_out = regularity_allowed(radial_basis, ell, regindex_out_val)
                 if allowed_in && allowed_out
@@ -5998,7 +6039,7 @@ function check_conditions(op::SphericalLaplacian)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::SphericalLaplacian)
@@ -6089,7 +6130,8 @@ function radial_matrix(op::SphericalEllProduct, regindex_in, regindex_out_val, e
     radial_basis = _spherical_ell_get_radial_basis(op)
     regtotal_val = regtotal(regindex_in)
     if regindex_in == regindex_out_val
-        result = op.ell_func(ell + regtotal_val) * operator_matrix(radial_basis, "Id", ell, regtotal_val)
+        n = n_size(radial_basis, ell)
+        result = op.ell_func(ell + regtotal_val) * spdiagm(0 => ones(Float64, n))
     else
         error("SphericalEllProduct: regindex_in must equal regindex_out_val")
     end
@@ -6102,7 +6144,7 @@ function check_conditions(op::SphericalEllProduct)
     if !isa(arg, AbstractCurrent)
         return false
     end
-    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local[op.radius_axis]
+    return !arg.layout.grid_space[op.radius_axis] && arg.layout.local_flags[op.radius_axis]
 end
 
 function enforce_conditions(op::SphericalEllProduct)
@@ -6201,6 +6243,8 @@ function ell_reversed(basis, dist)
     end
     error("ell_reversed not implemented for basis type $(typeof(basis))")
 end
+
+_ell_blocks(basis, dist) = ell_maps(basis, dist)
 
 function ell_maps(basis, dist)
     if hasproperty(basis, :ell_maps)

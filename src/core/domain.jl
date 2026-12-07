@@ -203,6 +203,13 @@ Return the total dimensionality (sum of basis dimensions).
 """
 get_dim(dom::Domain) = dom._dim
 
+function Base.getproperty(dom::Domain, sym::Symbol)
+    if sym === :dim
+        return getfield(dom, :_dim)
+    end
+    return getfield(dom, sym)
+end
+
 # ============================================================================
 # Cached attribute helpers
 # ============================================================================

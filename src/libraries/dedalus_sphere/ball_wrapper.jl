@@ -1327,22 +1327,22 @@ mutable struct BallTensorField2D <: AbstractBallTensorField
         ell_min = B.ell_min
         ell_max = B.ell_max
 
-        mesh = domain.dist.mesh
+        mesh = domain.distributor.mesh
         if length(mesh) == 0  # serial
-            ell_r_layout = domain.dist.layouts[2]  # 1-based
-            r_ell_layout = domain.dist.layouts[2]
+            ell_r_layout = domain.distributor.layouts[2]  # 1-based
+            r_ell_layout = domain.distributor.layouts[2]
         else
-            ell_r_layout = domain.dist.layouts[3]
-            r_ell_layout = domain.dist.layouts[2]
+            ell_r_layout = domain.distributor.layouts[3]
+            r_ell_layout = domain.distributor.layouts[2]
         end
 
         local_grid_shape = ell_r_layout.local_shape(scales = 1)
         local_grid_shape = (
-            Int(domain_dealias(domain)[1] * local_grid_shape[1]),
-            Int(domain_dealias(domain)[2] * local_grid_shape[2]),
+            Int(domain.dealias[1] * local_grid_shape[1]),
+            Int(domain.dealias[2] * local_grid_shape[2]),
         )
-        local_ellr_shape = ell_r_layout.local_shape(scales = domain_dealias(domain))
-        local_rell_shape = r_ell_layout.local_shape(scales = domain_dealias(domain))
+        local_ellr_shape = ell_r_layout.local_shape(scales = domain.dealias)
+        local_rell_shape = r_ell_layout.local_shape(scales = domain.dealias)
 
         grid_data = zeros(ComplexF64, 3^rank, local_grid_shape...)
         ellr_data = zeros(ComplexF64, 3^rank, local_ellr_shape...)
@@ -1350,7 +1350,7 @@ mutable struct BallTensorField2D <: AbstractBallTensorField
 
         fields = domain.new_fields(3^rank)
         for field in fields
-            preset_scales!(field, domain_dealias(domain))
+            field.preset_scales(domain.dealias)
         end
 
         coeff_data = Vector{Vector{ComplexF64}}()
@@ -1475,32 +1475,32 @@ mutable struct BallTensorField3D <: AbstractBallTensorField
         ell_min = B.ell_min
         ell_max = B.ell_max
 
-        mesh = domain.dist.mesh
+        mesh = domain.distributor.mesh
 
         if length(mesh) == 0  # serial
-            phi_layout = domain.dist.layouts[4]
-            th_m_layout = domain.dist.layouts[3]
-            ell_r_layout = domain.dist.layouts[2]
-            r_ell_layout = domain.dist.layouts[2]
+            phi_layout = domain.distributor.layouts[4]
+            th_m_layout = domain.distributor.layouts[3]
+            ell_r_layout = domain.distributor.layouts[2]
+            r_ell_layout = domain.distributor.layouts[2]
         elseif length(mesh) == 1  # 1D domain decomposition
-            phi_layout = domain.dist.layouts[5]
-            th_m_layout = domain.dist.layouts[3]
-            ell_r_layout = domain.dist.layouts[2]
-            r_ell_layout = domain.dist.layouts[2]
+            phi_layout = domain.distributor.layouts[5]
+            th_m_layout = domain.distributor.layouts[3]
+            ell_r_layout = domain.distributor.layouts[2]
+            r_ell_layout = domain.distributor.layouts[2]
         elseif length(mesh) == 2  # 2D domain decomposition
-            phi_layout = domain.dist.layouts[6]
-            th_m_layout = domain.dist.layouts[4]
-            ell_r_layout = domain.dist.layouts[3]
-            r_ell_layout = domain.dist.layouts[2]
+            phi_layout = domain.distributor.layouts[6]
+            th_m_layout = domain.distributor.layouts[4]
+            ell_r_layout = domain.distributor.layouts[3]
+            r_ell_layout = domain.distributor.layouts[2]
         else
             error("Unsupported mesh size: $(length(mesh))")
         end
 
         # Allocating arrays
-        local_grid_shape = phi_layout.local_shape(scales = domain_dealias(domain))
+        local_grid_shape = phi_layout.local_shape(scales = domain.dealias)
         grid_data = zeros(Float64, 3^rank, local_grid_shape...)
 
-        scales = (1, 1, domain_dealias(domain)[3])
+        scales = (1, 1, domain.dealias[3])
         local_ellr_shape = ell_r_layout.local_shape(scales = scales)
         mlr_ell_data = zeros(ComplexF64, 3^rank, local_ellr_shape...)
 
@@ -1508,13 +1508,13 @@ mutable struct BallTensorField3D <: AbstractBallTensorField
         mlr_r_data = zeros(ComplexF64, 3^rank, local_rell_shape...)
         rlm_data = zeros(ComplexF64, 3^rank, reverse(local_rell_shape)...)
 
-        scales = (1, domain_dealias(domain)[2], domain_dealias(domain)[3])
+        scales = (1, domain.dealias[2], domain.dealias[3])
         local_mthr_shape = th_m_layout.local_shape(scales = scales)
         mthr_data = zeros(ComplexF64, 3^rank, local_mthr_shape...)
 
         fields = domain.new_fields(3^rank)
         for field in fields
-            preset_scales!(field, domain_dealias(domain))
+            field.preset_scales(domain.dealias)
         end
 
         m_size = B.m_max - B.m_min + 1
@@ -1579,7 +1579,7 @@ function decrement_layout(tf::BallTensorField3D)
             for (i, field) in enumerate(tf.fields)
                 field.layout = tf.ell_r_layout
                 copyto!(field.data, tf.mlr_ell_data[i, ntuple(_ -> Colon(), ndims(tf.mlr_ell_data) - 1)...])
-                tf.domain.dist.paths[2].decrement([field])
+                tf.domain.distributor.paths[2].decrement([field])
                 tf.rlm_data[i, ntuple(_ -> Colon(), ndims(tf.rlm_data) - 1)...] .= permutedims(field.data)
             end
         else
@@ -1651,7 +1651,7 @@ function increment_layout(tf::BallTensorField3D)
             for (i, field) in enumerate(tf.fields)
                 field.layout = tf.r_ell_layout
                 copyto!(field.data, tf.mlr_r_data[i, ntuple(_ -> Colon(), ndims(tf.mlr_r_data) - 1)...])
-                tf.domain.dist.paths[2].increment([field])
+                tf.domain.distributor.paths[2].increment([field])
                 copyto!(tf.mlr_ell_data[i, ntuple(_ -> Colon(), ndims(tf.mlr_ell_data) - 1)...], field.data)
             end
         else

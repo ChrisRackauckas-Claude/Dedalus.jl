@@ -149,7 +149,7 @@ function _init_solver_base(
     end
     # Check that coupled dimensions are local
     cl = dist.coeff_layout
-    coupled_nonlocal = mc .& .~BitVector(cl.local)
+    coupled_nonlocal = mc .& .~BitVector(cl.local_flags)
     if any(coupled_nonlocal)
         nonlocal_axes = findall(coupled_nonlocal)
         throw(

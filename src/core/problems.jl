@@ -82,8 +82,18 @@ mutable struct ProblemData
     external_namespace::Union{Dict{String, Any}, Nothing}
 end
 
+# Forward shared ProblemData fields so problem subtypes expose the
+# variables/equations/distributor attributes directly.
+function Base.getproperty(p::ProblemBase, sym::Symbol)
+    if sym in (:variables, :LHS_variables, :equations, :dist, :local_namespace, :external_namespace)
+        return getfield(getfield(p, :data), sym)
+    end
+    return getfield(p, sym)
+end
+
 function get_namespace(data::ProblemData)
-    merged = copy(PARSEABLE_NAMESPACE)
+    merged = copy(OPERATOR_ALIASES)
+    merge!(merged, PARSEABLE_NAMESPACE)
     if data.external_namespace !== nothing
         merge!(merged, data.external_namespace)
     end
@@ -249,7 +259,7 @@ function add_equation!(problem::ProblemBase, equation; condition::String = "True
         "condition" => condition,
         "tensorsig" => expr.tensorsig,
         "dtype" => expr.dtype,
-        "valid_modes" => copy(valid_modes(expr)),
+        "valid_modes" => valid_modes(expr),
     )
     _check_equation_conditions(problem, eqn)
     _build_matrix_expressions(problem, eqn)
@@ -818,8 +828,10 @@ end
     _make_zero_field(dist, bases, tensorsig, dtype) -> Any
 
 Create a zero-valued field with the given specifications.
+Forward reference to field construction infrastructure.
 """
 function _make_zero_field(dist, bases, tensorsig, dtype)
+    # Stub: creates a zero field. Actual implementation depends on Field infrastructure.
     f = Field(dist; bases = bases, tensorsig = tensorsig, dtype = dtype)
     f["c"] = 0
     return f
@@ -829,6 +841,7 @@ end
     _make_scalar_field(dist; name="", dtype=Float64) -> Any
 
 Create a scalar field with no spatial bases.
+Forward reference to field construction infrastructure.
 """
 function _make_scalar_field(dist; name = "", dtype = Float64)
     return Field(dist; name = name, dtype = dtype)

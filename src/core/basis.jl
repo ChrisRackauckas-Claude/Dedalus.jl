@@ -3512,7 +3512,7 @@ function forward_transform_radius(b::AnnulusBasis, field, axis, gdata, cdata)
     S = spin_weights(b, field.tensorsig)
     plan = transform_plan(b, field.dist, grid_size, b.k)
     for i in CartesianIndices(S)
-        forward!(plan, view(temp, i), view(cdata, i), axis)
+        forward!(plan, component_view(temp, i), component_view(cdata, i), axis)
     end
     return nothing
 end
@@ -3540,7 +3540,7 @@ function backward_transform_radius(b::AnnulusBasis, field, axis, cdata, gdata)
     S = spin_weights(b, field.tensorsig)
     plan = transform_plan(b, field.dist, grid_size, b.k)
     for i in CartesianIndices(S)
-        backward!(plan, view(cdata, i), view(temp, i), axis)
+        backward!(plan, component_view(cdata, i), component_view(temp, i), axis)
     end
     # Apply backward spin recombination
     fill!(gdata, zero(eltype(gdata)))
@@ -4047,9 +4047,9 @@ function forward_transform_radius_disk(b::DiskBasis, field, axis, gdata, cdata)
     S = spin_weights(b, field.tensorsig)
     for i in CartesianIndices(S)
         s = S[i]
-        grid_shp = size(gdata[i])
+        grid_shp = size(component_view(gdata, i))
         plan = transform_plan(b, field.dist, grid_shp, axis, s)
-        forward!(plan, view(temp, i), view(cdata, i), axis)
+        forward!(plan, component_view(temp, i), component_view(cdata, i), axis)
     end
     return nothing
 end
@@ -4075,9 +4075,9 @@ function backward_transform_radius_disk(b::DiskBasis, field, axis, cdata, gdata)
     S = spin_weights(b, field.tensorsig)
     for i in CartesianIndices(S)
         s = S[i]
-        grid_shp = size(gdata[i])
+        grid_shp = size(component_view(gdata, i))
         plan = transform_plan(b, field.dist, grid_shp, axis, s)
-        backward!(plan, view(cdata, i), view(temp, i), axis)
+        backward!(plan, component_view(cdata, i), component_view(temp, i), axis)
     end
     # Apply backward spin recombination
     fill!(gdata, zero(eltype(gdata)))
@@ -4289,6 +4289,7 @@ end
 # -- Class constants --
 basis_dim(::SphereBasis) = 2
 basis_subaxis_dependence(::SphereBasis) = (true, true)
+basis_group_shape(b::SphereBasis) = b.group_shape_val
 const SPHERE_CONSTANT_MODE_VALUE = 1.0 / sqrt(2.0)
 
 # -- Constructor caching --
@@ -4839,9 +4840,9 @@ function forward_transform_colatitude(b::SphereBasis, field, axis, gdata, cdata)
     S = spin_weights(b, field.tensorsig)
     for i in CartesianIndices(S)
         s = S[i]
-        Ntheta = size(gdata[i], axis)
+        Ntheta = size(component_view(gdata, i), axis)
         plan = transform_plan(b, field.dist, Ntheta, s)
-        forward!(plan, view(temp, i), view(cdata, i), axis)
+        forward!(plan, component_view(temp, i), component_view(cdata, i), axis - 1)
     end
     return nothing
 end
@@ -4867,9 +4868,9 @@ function backward_transform_colatitude(b::SphereBasis, field, axis, cdata, gdata
     S = spin_weights(b, field.tensorsig)
     for i in CartesianIndices(S)
         s = S[i]
-        Ntheta = size(gdata[i], axis)
+        Ntheta = size(component_view(gdata, i), axis)
         plan = transform_plan(b, field.dist, Ntheta, s)
-        backward!(plan, view(cdata, i), view(temp, i), axis)
+        backward!(plan, component_view(cdata, i), component_view(temp, i), axis - 1)
     end
     # Apply backward spin recombination
     fill!(gdata, zero(eltype(gdata)))
@@ -5054,7 +5055,12 @@ end
 """
     m_maps(b::SphereBasis, dist)
 
-Compute a tuple of (m, mg_slice, mc_slice, ell_slice) for all local m values.
+Compute a tuple of `(m, mg_slice, mc_slice, ell_slice)` for retained local modes
+with valid coefficients on both sides of the colatitude transform. `mg_slice` and
+`mc_slice` index the local azimuth axis of the grid-side and coefficient-side
+data, and `ell_slice` indexes the local colatitude coefficients of `m` in
+increasing ell order. Modes folded into the start of a coefficient column hold
+their ells in reverse and get a reversed `ell_slice`.
 """
 function m_maps(b::SphereBasis, dist)
     cache_key = (:m_maps, dist)
@@ -5062,7 +5068,60 @@ function m_maps(b::SphereBasis, dist)
     if cached !== nothing
         return cached
     end
-    error("SphereBasis m_maps: requires distributor infrastructure not yet available")
+    az = first_axis(dist, b)
+    colat_transform = get_transform_object(dist, az + 1)
+    coeff_layout = colat_transform.layout0
+    grid_layout = colat_transform.layout1
+    domain = make_domain(dist, (b,))
+    scales = domain_dealias(domain)
+    m_coeff, ell_coeff = _local_sphere_groups(b, coeff_layout, domain, scales, az)
+    # The packed coefficient layout also contains padding with invalid (m, ell) pairs.
+    valid = @. (abs(m_coeff) <= ell_coeff) & (ell_coeff <= b.Lmax)
+    m_coeff = ifelse.(valid, m_coeff, nothing)
+    m_grid, _ = _local_sphere_groups(b, grid_layout, domain, scales, az)
+    gs_coeff = group_shape(domain, coeff_layout)[az]
+    gs_grid = group_shape(domain, grid_layout)[az]
+    maps = Tuple{Int, UnitRange{Int}, UnitRange{Int}, OrdinalRange{Int, Int}}[]
+    for m in unique(vec(permutedims(m_coeff)))
+        m === nothing && continue
+        mc_slice, ell_slice = _sphere_group_block(m_coeff, m, gs_coeff)
+        mg_slice, _ = _sphere_group_block(m_grid, m, gs_grid)
+        # Reverse ell_slice for folded modes so that ells are well-ordered
+        row = first(mc_slice)
+        if ell_coeff[row, first(ell_slice)] > ell_coeff[row, last(ell_slice)]
+            ell_slice = reverse(ell_slice)
+        end
+        push!(maps, (m, mg_slice, mc_slice, ell_slice))
+    end
+    result = Tuple(maps)
+    b._cache[cache_key] = result
+    return result
+end
+
+# Groups of the local (azimuth, colatitude) elements of a sphere basis in a layout.
+function _local_sphere_groups(b::SphereBasis, layout, domain, scales, az)
+    elements = local_elements(layout, domain, scales; broadcast = true)
+    i = elements[az]
+    j = elements[az + 1]
+    groups = elements_to_groups(
+        b, layout.grid_space[az:(az + 1)],
+        [repeat(i, 1, length(j)), repeat(permutedims(j), length(i), 1)]
+    )
+    return groups[1], groups[2]
+end
+
+# Azimuth block (of `group_size` entries) holding group `m`, and the range of
+# colatitude positions of `m` within that block.
+function _sphere_group_block(m_arr, m, group_size)
+    blocks = [
+        start:min(start + group_size - 1, size(m_arr, 1))
+            for start in 1:group_size:size(m_arr, 1)
+            if any(==(m), view(m_arr, start:min(start + group_size - 1, size(m_arr, 1)), :))
+    ]
+    length(blocks) == 1 || error("SphereBasis m_maps: m = $m spans $(length(blocks)) local azimuth blocks")
+    block = only(blocks)
+    cols = findall(j -> any(==(m), view(m_arr, block, j)), axes(m_arr, 2))
+    return block, first(cols):last(cols)
 end
 
 """
@@ -5090,89 +5149,62 @@ end
 """
     ell_maps(b::SphereBasis, dist)
 
-Compute a tuple of (ell, m_slice, ell_slice) for all local ells in coeff space.
+Return one `(ell, m_ind, ell_ind)` tuple per local degree in coefficient
+space. The indices are 1-based selectors for the azimuth and colatitude axes.
 """
 function ell_maps(b::SphereBasis, dist)
-    cache_key = (:ell_maps, dist)
-    cached = get(b._cache, cache_key, nothing)
-    if cached !== nothing
-        return cached
-    end
-    # Build ell_maps from the coeff-space layout.
-    # In coeff-coeff space, use elements_to_groups to find (m, ell) for each position,
-    # then group by ell to produce (ell, m_slice, ell_slice) entries.
-    cl = coeff_layout(dist)
-    domain = make_domain(dist, (b,))
-    azimuth_axis = first_axis(dist, b)          # 1-based axis for azimuth
-    colatitude_axis = first_axis(dist, b) + 1    # 1-based axis for colatitude
-
-    # Get local elements (0-based) in coeff space
-    le = local_elements(cl, domain, Tuple(b.dealias_tuple); broadcast = true)
-
-    # Build element index arrays for this basis's axes
-    fa = first_axis(dist, b)
-    la = last_axis(dist, b)
-    basis_le = [le[ax] for ax in fa:la]  # (azimuth_elements, colatitude_elements)
-
-    # Create meshgrid of 0-based element indices
-    n_az = length(basis_le[1])
-    n_co = length(basis_le[2])
-    i_grid = repeat(reshape(basis_le[1], n_az, 1), 1, n_co)
-    j_grid = repeat(reshape(basis_le[2], 1, n_co), n_az, 1)
-
-    # Convert to (m, ell) groups
-    gs = cl.grid_space[fa:la]
-    groups = elements_to_groups(b, gs, [i_grid, j_grid])
-    m_arr = groups[1]
-    ell_arr = groups[2]
-
-    # Build ell_maps: for each unique ell, collect the data indices
-    # m_ind and ell_ind are 1-based Julia indices into the local data array
-    result = Tuple{Int, Any, Any}[]
-    seen_ells = Dict{Int, Bool}()
-    for j in 1:n_co
-        for i in 1:n_az
-            ell_val = ell_arr[i, j]
-            m_val = m_arr[i, j]
-            if abs(m_val) > ell_val
-                continue  # invalid mode
+    return get!(b._cache, (:ell_maps, dist)) do
+        degrees = Dict{Int, Tuple{Vector{Int}, Vector{Int}}}()
+        order = Int[]
+        for (ell, rows, columns) in _ell_blocks(b, dist)
+            if !haskey(degrees, ell)
+                push!(order, ell)
+                degrees[ell] = (Int[], Int[])
             end
-            if !haskey(seen_ells, ell_val)
-                seen_ells[ell_val] = true
-                # Find all positions with this ell
-                m_indices = Int[]
-                ell_indices = Int[]
-                for jj in 1:n_co
-                    for ii in 1:n_az
-                        if ell_arr[ii, jj] == ell_val && abs(m_arr[ii, jj]) <= ell_arr[ii, jj]
-                            push!(m_indices, ii)
-                            push!(ell_indices, jj)
-                        end
-                    end
-                end
-                # If all ell_indices are the same (single column), use scalar index
-                unique_ell_inds = unique(ell_indices)
-                if length(unique_ell_inds) == 1
-                    ell_ind = unique_ell_inds[1]
+            m_indices, ell_indices = degrees[ell]
+            append!(m_indices, rows)
+            append!(ell_indices, fill(only(columns), length(rows)))
+        end
+        return Tuple(
+            map(order) do ell
+                m_indices, ell_indices = degrees[ell]
+                rows = sort!(unique(m_indices))
+                m_ind = if length(rows) == 1
+                    only(rows)
+                elseif rows == first(rows):last(rows)
+                    first(rows):last(rows)
                 else
-                    ell_ind = ell_indices
+                    rows
                 end
-                # For m_indices, check if they form a contiguous range
-                unique_m_inds = sort(unique(m_indices))
-                if length(unique_m_inds) == 1
-                    m_ind = unique_m_inds[1]
-                elseif unique_m_inds == collect(unique_m_inds[1]:unique_m_inds[end])
-                    m_ind = unique_m_inds[1]:unique_m_inds[end]
-                else
-                    m_ind = unique_m_inds
+                ell_ind = all(==(first(ell_indices)), ell_indices) ? first(ell_indices) : ell_indices
+                (ell, m_ind, ell_ind)
+            end
+        )
+    end
+end
+
+# Rectangular views of valid coefficient cells for per-degree transforms.
+function _ell_blocks(b::SphereBasis, dist)
+    return get!(b._cache, (:_ell_blocks, dist)) do
+        az = first_axis(dist, b)
+        domain = make_domain(dist, (b,))
+        m, ell = _local_sphere_groups(b, coeff_layout(dist), domain, domain_dealias(domain), az)
+        blocks = Tuple{Int, UnitRange{Int}, UnitRange{Int}}[]
+        for j in axes(ell, 2)
+            i = first(axes(ell, 1))
+            while i <= last(axes(ell, 1))
+                degree = ell[i, j]
+                start = i
+                i += 1
+                abs(m[start, j]) <= degree <= b.Lmax || continue
+                while i <= last(axes(ell, 1)) && ell[i, j] == degree && abs(m[i, j]) <= degree
+                    i += 1
                 end
-                push!(result, (ell_val, m_ind, ell_ind))
+                push!(blocks, (degree, start:(i - 1), j:j))
             end
         end
+        Tuple(blocks)
     end
-    result_tuple = Tuple(result)
-    b._cache[cache_key] = result_tuple
-    return result_tuple
 end
 
 function Base.show(io::IO, b::SphereBasis)
@@ -5333,71 +5365,28 @@ end
 """
     ell_maps(b::AbstractRegularityBasis, dist)
 
-Compute ell maps by delegating to the same logic as SphereBasis.ell_maps.
-In Python this calls SphereBasis.ell_maps(self, dist) as an unbound method.
+Return one local coefficient selector per degree for a radial-only basis.
 """
 function ell_maps(b::AbstractRegularityBasis, dist)
-    cache_key = (:ell_maps, dist)
-    cached = get(b._cache, cache_key, nothing)
-    if cached !== nothing
-        return cached
+    return get!(b._cache, (:ell_maps, dist)) do
+        Tuple(
+            (ell, length(rows) == 1 ? only(rows) : rows, only(columns))
+                for (ell, rows, columns) in _ell_blocks(b, dist)
+        )
     end
-    # Delegate to SphereBasis.ell_maps logic.
-    # In Python this calls SphereBasis.ell_maps(self, dist) as an unbound method.
-    # The RegularityBasis is 3D (azimuth, colatitude, radius). The ell_maps
-    # only depends on the S2 (azimuth, colatitude) axes, which have the same
-    # data layout. We reuse the SphereBasis ell_maps from the parent 3D basis.
-    #
-    # Find the SphereBasis that shares our coordinate system.
-    # We look it up from the coordsys cache since RegularityBasis doesn't store
-    # a direct reference to its SphereBasis.
-    cl = coeff_layout(dist)
-    domain = make_domain(dist, (b,))
-    azimuth_axis = first_axis(dist, b)
-    colatitude_axis = first_axis(dist, b) + 1
+end
 
-    # Get local elements (0-based) in coeff space
-    le = local_elements(cl, domain, Tuple(b.dealias); broadcast = true)
-
-    # Build element index arrays for the S2 axes
-    fa = first_axis(dist, b)
-    basis_le_az = le[fa]        # azimuth elements
-    basis_le_co = le[fa + 1]    # colatitude elements
-
-    n_az = length(basis_le_az)
-    n_co = length(basis_le_co)
-
-    # For RegularityBasis in coeff-coeff space, the first two axes map to (m, ell)
-    # via elements_to_groups. We need to extract the S2 part.
-    gs = cl.grid_space[fa:(fa + 1)]
-    i_grid = repeat(reshape(basis_le_az, n_az, 1), 1, n_co)
-    j_grid = repeat(reshape(basis_le_co, 1, n_co), n_az, 1)
-
-    # elements_to_groups for RegularityBasis maps (m, ell, n) -> groups
-    # but we only need the S2 part. The first axis in coeff space maps m -> 0
-    # (grouped), second axis gives ell directly.
-    # For the S2 axes: in coeff space, groups[1]=0, groups[2]=ell value
-    # So ell = basis_le_co (0-based element indices = ell values for colatitude axis)
-
-    result = Tuple{Int, Any, Any}[]
-    seen_ells = Dict{Int, Bool}()
-    for j in 1:n_co
-        ell_val = basis_le_co[j]  # 0-based colatitude element = ell value
-        if !haskey(seen_ells, ell_val)
-            seen_ells[ell_val] = true
-            # m_ind covers all azimuth positions (they are all grouped to m=0)
-            if n_az == 1
-                m_ind = 1
-            else
-                m_ind = 1:n_az
-            end
-            ell_ind = j  # 1-based index into colatitude axis
-            push!(result, (ell_val, m_ind, ell_ind))
-        end
+function _ell_blocks(b::AbstractRegularityBasis, dist)
+    return get!(b._cache, (:_ell_blocks, dist)) do
+        domain = make_domain(dist, (b,))
+        az = first_axis(dist, b)
+        elements = local_elements(coeff_layout(dist), domain, Tuple(b.dealias); broadcast = true)
+        rows = 1:length(elements[az])
+        Tuple(
+            (ell, rows, j:j) for (j, ell) in enumerate(elements[az + 1])
+                if !isempty(rows) && 0 <= ell < b.shape[2]
+        )
     end
-    result_tuple = Tuple(result)
-    b._cache[cache_key] = result_tuple
-    return result_tuple
 end
 
 """
@@ -5622,7 +5611,7 @@ function forward_regularity_recombination(b::AbstractRegularityBasis, tensorsig,
         # Flatten tensor axes
         shp = size(gdata)
         temp = reshape(gdata, (prod(shp[1:rank]), shp[(rank + 1):end]...))
-        slices = [Colon() for _ in 1:ndims(temp)]
+        slices = Any[Colon() for _ in 1:ndims(temp)]
         # Apply Q transformations for each ell to flattened tensor data
         for (ell, m_ind, ell_ind) in ell_maps
             # Python: slices[axis-2+1] = m_ind, slices[axis-1+1] = ell_ind
@@ -5652,7 +5641,7 @@ function backward_regularity_recombination(b::AbstractRegularityBasis, tensorsig
         # Flatten tensor axes
         shp = size(gdata)
         temp = reshape(gdata, (prod(shp[1:rank]), shp[(rank + 1):end]...))
-        slices = [Colon() for _ in 1:ndims(temp)]
+        slices = Any[Colon() for _ in 1:ndims(temp)]
         # Apply Q^T transformations for each ell to flattened tensor data
         for (ell, m_ind, ell_ind) in ell_maps
             slices_copy = copy(slices)
@@ -6059,13 +6048,7 @@ function transform_plan(b::ShellRadialBasis, dist, grid_size, k)
     bp = b.alpha[2] + k
     a0 = b.alpha[1]
     b0 = b.alpha[2]
-    # Build matrix transform plan using Jacobi polynomials
-    N = b.Nmax + 1
-    z, w = jacobi_quadrature(grid_size, a0, b0)
-    P = jacobi_polynomials(N, a, bp, z)
-    fwd = transpose(P) * Diagonal(w)
-    bwd = P
-    plan = MatrixTransformPlan(Matrix{Float64}(fwd), Matrix{Float64}(bwd))
+    plan = JacobiMMT(grid_size, b.Nmax + 1, a, bp, a0, b0)
     b._cache[cache_key] = plan
     return plan
 end
@@ -6085,13 +6068,13 @@ function forward_transform_radius_shell(b::ShellRadialBasis, field, axis, gdata,
         gdata = gdata .* radial_transform_factor(b, field.scales[axis], data_axis, -b.k)
     end
     # Apply recombinations
-    forward_regularity_recombination(b, field.tensorsig, axis, gdata; ell_maps = ell_maps(b, field.dist))
+    forward_regularity_recombination(b, field.tensorsig, axis, gdata; ell_maps = _ell_blocks(b, field.dist))
     temp = copy(gdata)
     # Perform radial transforms component-by-component
     R = regularity_classes(b, field.tensorsig)
     for (regindex, regtotal_val) in pairs(R)
         plan = transform_plan(b, field.dist, grid_size, b.k)
-        forward!(plan, view(temp, regindex), view(cdata, regindex), axis)
+        forward!(plan, component_view(temp, regindex), component_view(cdata, regindex), axis)
     end
     return nothing
 end
@@ -6109,11 +6092,11 @@ function backward_transform_radius_shell(b::ShellRadialBasis, field, axis, cdata
     temp = zeros(eltype(gdata), size(gdata))
     for (i, r) in pairs(R)
         plan = transform_plan(b, field.dist, grid_size, b.k)
-        backward!(plan, view(cdata, i), view(temp, i), axis)
+        backward!(plan, component_view(cdata, i), component_view(temp, i), axis)
     end
     copyto!(gdata, temp)
     # Regularity recombination
-    backward_regularity_recombination(b, field.tensorsig, axis, gdata, ell_maps(b, field.dist))
+    backward_regularity_recombination(b, field.tensorsig, axis, gdata, _ell_blocks(b, field.dist))
     # Multiply by radial factor
     if b.k > 0
         gdata .*= radial_transform_factor(b, field.scales[axis], data_axis, b.k)
@@ -6563,7 +6546,7 @@ function transform_plan(b::BallRadialBasis, dist, grid_shape_val, regindex, axis
     if !haskey(_ball_radial_transforms, b.radius_library)
         error("BallRadialBasis transform library '$(b.radius_library)' not registered. Register it in _ball_radial_transforms.")
     end
-    plan = _ball_radial_transforms[b.radius_library](grid_shape_val, b.Nmax + 1, axis, ell_maps(b, dist), regindex, regtotal_val, k, alpha)
+    plan = _ball_radial_transforms[b.radius_library](grid_shape_val, b.Nmax + 1, axis, _ell_blocks(b, dist), regindex, regtotal_val, k, alpha)
     b._cache[cache_key] = plan
     return plan
 end
@@ -6577,14 +6560,14 @@ Forward radial transform for ball basis.
 """
 function forward_transform_radius_ball(b::BallRadialBasis, field, axis, gdata, cdata)
     # Apply recombination
-    forward_regularity_recombination(b, field.tensorsig, axis, gdata; ell_maps = ell_maps(b, field.dist))
+    forward_regularity_recombination(b, field.tensorsig, axis, gdata; ell_maps = _ell_blocks(b, field.dist))
     # Perform radial transforms component-by-component
     R = regularity_classes(b, field.tensorsig)
     temp = copy(gdata)
     for (regindex, regtotal_val) in pairs(R)
-        grid_shape_val = size(gdata[regindex])
+        grid_shape_val = size(component_view(gdata, regindex))
         plan = transform_plan(b, field.dist, grid_shape_val, regindex, axis, regtotal_val, b.k, b.alpha)
-        forward!(plan, view(temp, regindex), view(cdata, regindex), axis)
+        forward!(plan, component_view(temp, regindex), component_view(cdata, regindex), axis)
     end
     return nothing
 end
@@ -6599,13 +6582,13 @@ function backward_transform_radius_ball(b::BallRadialBasis, field, axis, cdata, 
     R = regularity_classes(b, field.tensorsig)
     temp = zeros(eltype(gdata), size(gdata))
     for (regindex, regtotal_val) in pairs(R)
-        grid_shape_val = size(gdata[regindex])
+        grid_shape_val = size(component_view(gdata, regindex))
         plan = transform_plan(b, field.dist, grid_shape_val, regindex, axis, regtotal_val, b.k, b.alpha)
-        backward!(plan, view(cdata, regindex), view(temp, regindex), axis)
+        backward!(plan, component_view(cdata, regindex), component_view(temp, regindex), axis)
     end
     copyto!(gdata, temp)
     # Apply recombinations
-    backward_regularity_recombination(b, field.tensorsig, axis, gdata, ell_maps(b, field.dist))
+    backward_regularity_recombination(b, field.tensorsig, axis, gdata, _ell_blocks(b, field.dist))
     return nothing
 end
 
@@ -6904,6 +6887,8 @@ Delegate ell_maps to the sphere_basis.
 function ell_maps(b::AbstractSpherical3DBasis, dist)
     return ell_maps(b.sphere_basis, dist)
 end
+
+_ell_blocks(b::AbstractSpherical3DBasis, dist) = _ell_blocks(b.sphere_basis, dist)
 
 """
     ell_reversed(b::AbstractSpherical3DBasis, dist)
@@ -7605,14 +7590,14 @@ function forward_transform_radius_shell_3d(b::ShellBasis, field, axis, gdata, cd
     # Apply regularity recombination using 3D ell maps
     forward_regularity_recombination(
         radial_basis, field.tensorsig, axis, gdata;
-        ell_maps = ell_maps(b, field.dist)
+        ell_maps = _ell_blocks(b, field.dist)
     )
     # Perform radial transforms component-by-component
     R = regularity_classes(radial_basis, field.tensorsig)
     temp = copy(cdata)
     for (regindex, regtotal_val) in pairs(R)
         plan = transform_plan(radial_basis, field.dist, grid_size, b.k)
-        forward!(plan, view(gdata, regindex), view(temp, regindex), axis)
+        forward!(plan, component_view(gdata, regindex), component_view(temp, regindex), axis)
     end
     copyto!(cdata, temp)
     return nothing
@@ -7632,13 +7617,13 @@ function backward_transform_radius_shell_3d(b::ShellBasis, field, axis, cdata, g
     temp = copy(gdata)
     for (i, r) in pairs(R)
         plan = transform_plan(radial_basis, field.dist, grid_size, b.k)
-        backward!(plan, view(cdata, i), view(temp, i), axis)
+        backward!(plan, component_view(cdata, i), component_view(temp, i), axis)
     end
     copyto!(gdata, temp)
     # Apply regularity recombinations using 3D ell maps
     backward_regularity_recombination(
         radial_basis, field.tensorsig, axis, gdata,
-        ell_maps(b, field.dist)
+        _ell_blocks(b, field.dist)
     )
     # Multiply by radial factor
     if b.k > 0
@@ -7839,7 +7824,7 @@ function build_meridional_ncc_matrix(b::ShellBasis, product, subproblem, ncc_cut
     spin_coeffs = copy(coeffs)
     backward_regularity_recombination(
         b.radial_basis, product.ncc.tensorsig,
-        axis, spin_coeffs, ell_maps(ncc_basis, product.dist)
+        axis, spin_coeffs, _ell_blocks(ncc_basis, product.dist)
     )
     # Build deferred S2 NCC for each radial index
     s2b = S2_basis(b)
@@ -8215,7 +8200,7 @@ function transform_plan(b::BallBasis, dist, grid_shape_val, regindex, axis, regt
     if haskey(_ball_basis_transforms, radius_lib)
         plan = _ball_basis_transforms[radius_lib](
             grid_shape_val, Nmax + 1, axis,
-            ell_maps(b, dist), regindex,
+            _ell_blocks(b, dist), regindex,
             regtotal_val, k, alpha
         )
     else
@@ -8236,18 +8221,18 @@ function forward_transform_radius_ball_3d(b::BallBasis, field, axis, gdata, cdat
     # Apply regularity recombination
     forward_regularity_recombination(
         radial_basis, field.tensorsig, axis, gdata;
-        ell_maps = ell_maps(b, field.dist)
+        ell_maps = _ell_blocks(b, field.dist)
     )
     # Perform radial transforms component-by-component
     R = regularity_classes(radial_basis, field.tensorsig)
     temp = zeros(eltype(cdata), size(cdata))
     for (regindex, regtotal_val) in pairs(R)
-        gs = size(gdata[regindex])
+        gs = size(component_view(gdata, regindex))
         plan = transform_plan(
             b, field.dist, gs, regindex, axis, regtotal_val,
             radial_basis.k, radial_basis.alpha
         )
-        forward!(plan, view(gdata, regindex), view(temp, regindex), axis)
+        forward!(plan, component_view(gdata, regindex), component_view(temp, regindex), axis)
     end
     copyto!(cdata, temp)
     return nothing
@@ -8264,18 +8249,18 @@ function backward_transform_radius_ball_3d(b::BallBasis, field, axis, cdata, gda
     R = regularity_classes(radial_basis, field.tensorsig)
     temp = zeros(eltype(gdata), size(gdata))
     for (regindex, regtotal_val) in pairs(R)
-        gs = size(gdata[regindex])
+        gs = size(component_view(gdata, regindex))
         plan = transform_plan(
             b, field.dist, gs, regindex, axis, regtotal_val,
             radial_basis.k, radial_basis.alpha
         )
-        backward!(plan, view(cdata, regindex), view(temp, regindex), axis)
+        backward!(plan, component_view(cdata, regindex), component_view(temp, regindex), axis)
     end
     copyto!(gdata, temp)
     # Apply regularity recombinations
     backward_regularity_recombination(
         radial_basis, field.tensorsig, axis, gdata,
-        ell_maps(b, field.dist)
+        _ell_blocks(b, field.dist)
     )
     return nothing
 end
@@ -8429,11 +8414,47 @@ end
 # Update ShellRadialBasis basis_mul to support ShellBasis construction
 # ============================================================================
 
-# Fix the error in ShellRadialBasis basis_mul that previously said "not yet implemented"
-function basis_mul_shell_radial_sphere(a::ShellRadialBasis, other::SphereBasis)
-    # Combine to form a ShellBasis
-    error("ShellRadialBasis * SphereBasis -> ShellBasis: use ShellBasis constructor directly")
+"""
+    basis_mul(a::SphereBasis, other::ShellRadialBasis)
+
+Combine an S2 basis with a shell radial basis into a full `ShellBasis`:
+the product of a field constant in radius with a field constant on the
+sphere varies in all three directions.
+"""
+function basis_mul(a::SphereBasis, other::ShellRadialBasis)
+    a.coordsys isa SphericalCoordinates || return nothing
+    a.dtype === other.dtype || return nothing
+    return ShellBasis(
+        a.coordsys, (a.shape[1], a.shape[2], other.radial_size), a.dtype;
+        radii = other.radii, k = other.k, alpha = other.alpha,
+        dealias = (a.dealias_tuple[1], a.dealias_tuple[2], other.dealias[3]),
+        azimuth_library = a.azimuth_library,
+        colatitude_library = a.colatitude_library,
+        radius_library = other.radius_library
+    )
 end
+
+basis_mul(a::ShellRadialBasis, other::SphereBasis) = basis_mul(other, a)
+
+"""
+    basis_mul(a::SphereBasis, other::BallRadialBasis)
+
+Combine an S2 basis with a ball radial basis into a full `BallBasis`.
+"""
+function basis_mul(a::SphereBasis, other::BallRadialBasis)
+    a.coordsys isa SphericalCoordinates || return nothing
+    a.dtype === other.dtype || return nothing
+    return BallBasis(
+        a.coordsys, (a.shape[1], a.shape[2], other.radial_size), a.dtype;
+        radius = other.radius, k = other.k, alpha = other.alpha,
+        dealias = (a.dealias_tuple[1], a.dealias_tuple[2], other.dealias[3]),
+        azimuth_library = a.azimuth_library,
+        colatitude_library = a.colatitude_library,
+        radius_library = other.radius_library
+    )
+end
+
+basis_mul(a::BallRadialBasis, other::SphereBasis) = basis_mul(other, a)
 
 # ============================================================================
 # Additional exports for the new types
