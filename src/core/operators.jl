@@ -797,20 +797,21 @@ function enforce_conditions(op::Convert)
     end
 end
 
-function _check_polar_conversion(b_in, b_out; coeff_space::Bool = true)
+_polar_azimuth_grid(b, dist, scale) =
+    b.mmax == 0 ? [0.0] : vec(global_grid(b.azimuth_basis, dist, scale))
+
+function _check_polar_conversion(b_in, b_out)
     same_family = typeof(b_in) === typeof(b_out)
     same_geom = same_family && (
         b_in isa AnnulusBasis ? b_in.radii == b_out.radii : b_in.radius == b_out.radius
     )
-    same_shape = coeff_space ? b_in.shape == b_out.shape :
-        (b_in.shape[2] == b_out.shape[2] && (b_in.shape[1] == b_out.shape[1] || b_in.shape[1] == 1))
     if !(
             same_family &&
                 b_in.coordsys == b_out.coordsys &&
                 b_in.dtype === b_out.dtype &&
                 same_geom &&
                 b_in.alpha == b_out.alpha &&
-                same_shape
+                b_in.shape == b_out.shape
         )
         throw(
             ArgumentError(
@@ -822,13 +823,46 @@ function _check_polar_conversion(b_in, b_out; coeff_space::Bool = true)
     return nothing
 end
 
+function _check_polar_grid_conversion(op::Convert, arg, out, layout)
+    b_in = op.input_basis
+    b_out = op.output_basis
+    same_meta = typeof(b_in) === typeof(b_out) &&
+        b_in.coordsys == b_out.coordsys &&
+        b_in.dtype === b_out.dtype
+    if same_meta
+        r_in = vec(global_grid_radius(b_in, op.dist, arg.scales[op.last_axis]))
+        r_out = vec(global_grid_radius(b_out, op.dist, out.scales[op.last_axis]))
+        radius_ok = length(r_in) == length(r_out) &&
+            isapprox(r_in, r_out; rtol = 1.0e-12, atol = 1.0e-12)
+        azimuth_ok = if layout.grid_space[op.first_axis]
+            phi_in = _polar_azimuth_grid(b_in, op.dist, arg.scales[op.first_axis])
+            phi_out = _polar_azimuth_grid(b_out, op.dist, out.scales[op.first_axis])
+            b_in.mmax == 0 || (
+                length(phi_in) == length(phi_out) &&
+                    isapprox(phi_in, phi_out; rtol = 1.0e-12, atol = 1.0e-12)
+            )
+        else
+            b_in.shape[1] == b_out.shape[1]
+        end
+        if azimuth_ok && radius_ok
+            return nothing
+        end
+    end
+    throw(
+        ArgumentError(
+            "unsupported polar grid conversion from $b_in to $b_out: bases must match in " *
+                "family, coordinates, dtype, and effective grid"
+        )
+    )
+end
+
 function operate(op::Convert, out)::Nothing
     arg = op.args[1]
     layout = arg.layout
     # Grid space: identity (copy data)
     if layout.grid_space[op.last_axis]
         if op.input_basis isa PolarBasis && op.output_basis isa PolarBasis
-            _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = false)
+            _check_polar_grid_conversion(op, arg, out, layout)
         end
         preset_layout!(out, layout)
         if length(out.data) > 0
@@ -837,7 +871,7 @@ function operate(op::Convert, out)::Nothing
     else
         # Coefficient space: apply conversion matrix
         if op.input_basis isa PolarBasis && op.output_basis isa PolarBasis
-            _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = true)
+            _check_polar_conversion(op.input_basis, op.output_basis)
             return _operate_polar_m!(op, out)
         end
         preset_layout!(out, layout)
@@ -855,7 +889,7 @@ spinindex_out(op::Convert, spinindex_in) = (spinindex_in,)
 
 function radial_matrix(op::Convert, spinindex_in, spinindex_out_val, m)
     spinindex_in == spinindex_out_val || error("Convert does not couple spin components")
-    _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = true)
+    _check_polar_conversion(op.input_basis, op.output_basis)
     radial_basis = op.input_basis
     spintotal_in = spintotal(radial_basis, op.operand.tensorsig, spinindex_in)
     dk = op.output_basis.k - radial_basis.k
@@ -988,8 +1022,13 @@ end
 
 """
     Interpolate
+    Interpolate(arg, coord, position; out = nothing)
 
 Interpolation along one coordinate at a specified position.
+
+When interpolating a `PolarBasis` operand along its azimuthal coordinate, any
+caller-supplied `out` buffer must be a `LockedField` so the fixed-azimuth result
+remains locked to grid space along the azimuth.
 """
 mutable struct Interpolate <: AbstractLinearOperator
     args::Vector{Any}
@@ -1027,6 +1066,7 @@ function Interpolate(arg, coord, position; out = nothing)
     if input_basis isa PolarBasis
         azimuth = get_coords(input_basis.coordsys)[1]
         output_basis = if coord == azimuth
+            out !== nothing && _check_polar_azimuth_out(out)
             radial_basis(input_basis)
         else
             _is_azimuth_locked(arg) && throw(
@@ -1142,11 +1182,20 @@ end
 Row vector evaluating the band-limited (`|m| <= min(mmax, (N - 1) ÷ 2)`)
 trigonometric interpolant of azimuthal grid values at angle `position`.
 """
+function _check_polar_azimuth_out(out)
+    out isa LockedField && return nothing
+    throw(
+        ArgumentError(
+            "polar azimuth interpolation requires a LockedField output buffer, got $(typeof(out))"
+        )
+    )
+end
+
 function _polar_azimuth_interpolation_vector(basis, dist, scale, position)
     cache_key = (:azimuth_interpolation_vector, dist, scale, position)
     cached = get(basis._cache, cache_key, nothing)
     cached !== nothing && return cached
-    phi = basis.mmax == 0 ? [0.0] : vec(global_grid(basis.azimuth_basis, dist, scale))
+    phi = _polar_azimuth_grid(basis, dist, scale)
     N = length(phi)
     mmax = min(basis.mmax, (N - 1) ÷ 2)
     result = reshape(
@@ -1158,12 +1207,11 @@ function _polar_azimuth_interpolation_vector(basis, dist, scale, position)
 end
 
 function _operate_polar_azimuth_interpolate!(op, out)::Nothing
+    _check_polar_azimuth_out(out)
     arg = op.args[1]
     preset_layout!(out, arg.layout)
-    if out isa LockedField
-        lock_axis_to_grid!(out, op.first_axis)
-        out._cache[:fixed_azimuth] = true
-    end
+    lock_axis_to_grid!(out, op.first_axis)
+    out._cache[:fixed_azimuth] = true
     data_axis = op.first_axis + length(arg.tensorsig)
     A = _polar_azimuth_interpolation_vector(
         op.input_basis, op.dist, arg.scales[op.first_axis], op.position

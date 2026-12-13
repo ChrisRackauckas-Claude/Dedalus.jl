@@ -169,6 +169,49 @@ using LinearAlgebra: I
         for b_bad in (b_radii, b_shape, b_disk)
             @test_throws ArgumentError evaluate(Convert(f_alpha, b_bad))
         end
+        change_layout!(f_alpha, "g")
+        for b_bad in (b_radii, b_shape, b_disk)
+            @test_throws ArgumentError evaluate(Convert(f_alpha, b_bad))
+        end
+    end
+
+    @testset "polar grid conversion preserves matching effective grids $bname T=$T" for
+        (bname, ctor) in [("disk", DiskBasis), ("annulus", AnnulusBasis)], T in dtype_range
+        c = PolarCoordinates("phi", "r")
+        d = Distributor(c, T)
+        mkbasis(shape; dealias = (1.0, 1.0)) = ctor === DiskBasis ?
+            ctor(c, shape, T; radius = 1.0, dealias = dealias) :
+            ctor(c, shape, T; radii = (0.5, 1.0), dealias = dealias)
+
+        b_in = mkbasis((16, 8); dealias = (1.5, 1.5))
+        b_out = mkbasis((24, 12))
+        _, r_in = local_grids(d, b_in; scales = (1.5, 1.5))
+        _, r_out = local_grids(d, b_out)
+        f = Field(d; bases = (b_in,), dtype = T)
+        preset_scales!(f, (1.5, 1.5))
+        f["g"] = 2 .+ r_in .^ 2
+        g = evaluate(Convert(f, b_out))
+        @test size(g["g"]) == (24, 12)
+        @test isapprox(g["g"], repeat(T.(2 .+ r_out .^ 2), 24, 1); atol = 1.0e-12)
+        change_layout!(f, "c")
+        @test_throws ArgumentError evaluate(Convert(f, b_out))
+
+        b_ax2 = mkbasis((2, 8))
+        b_ax1 = mkbasis((1, 8))
+        b_full = mkbasis((16, 8))
+        _, r_ax = local_grids(d, b_ax2)
+        f_ax = Field(d; bases = (b_ax2,), dtype = T)
+        f_ax["g"] = 2 .+ r_ax .^ 2
+        g_ax1 = evaluate(Convert(f_ax, b_ax1))
+        @test size(g_ax1["g"]) == (1, 8)
+        @test isapprox(g_ax1["g"], T.(2 .+ r_ax .^ 2); atol = 1.0e-12)
+        g_full = evaluate(Convert(f_ax, b_full))
+        @test size(g_full["g"]) == (16, 8)
+        @test isapprox(g_full["g"], repeat(T.(2 .+ r_ax .^ 2), 16, 1); atol = 1.0e-12)
+
+        b_bad_r = mkbasis((24, 10))
+        change_layout!(f, "g")
+        @test_throws ArgumentError evaluate(Convert(f, b_bad_r))
     end
 
     @testset "polar conversion matrix powers $bname" for

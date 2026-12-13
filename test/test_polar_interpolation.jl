@@ -83,3 +83,28 @@ end
         end
     end
 end
+
+@testset "Fixed-azimuth output buffer validation" begin
+    @testset "$ctor T=$T" for ctor in (DiskBasis, AnnulusBasis), T in (Float64, ComplexF64)
+        c = PolarCoordinates("phi", "r")
+        d = Distributor(c, T)
+        b = ctor === DiskBasis ? ctor(c, (16, 8), T; radius = 1.0) : ctor(c, (16, 8), T; radii = (0.5, 1.0))
+        phi, r = local_grids(d, b)
+        f = Field(d; bases = (b,), dtype = T)
+        f["g"] = r .* cos.(phi)
+
+        plain_out = Field(d; bases = (Dedalus.radial_basis(b),), dtype = T)
+        @test_throws ArgumentError Interpolate(f, c.coords[1], 0.24; out = plain_out)
+        op_mut = Interpolate(f, c.coords[1], 0.24)
+        op_mut.out = plain_out
+        @test_throws ArgumentError evaluate(op_mut)
+
+        locked_out = LockedField(d; bases = (Dedalus.radial_basis(b),), dtype = T)
+        res = evaluate(Interpolate(f, c.coords[1], 0.24; out = locked_out))
+        @test res === locked_out
+        @test locked_out["g"] ≈ r .* cos(0.24) atol = 1.0e-12
+        @test_throws ArgumentError locked_out["c"]
+        @test_throws ArgumentError Interpolate(locked_out, c.coords[2], 0.0)
+        @test_throws ArgumentError evaluate(2 * locked_out)
+    end
+end
