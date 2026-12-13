@@ -134,6 +134,12 @@ Require the expression to be maximally first order in the specified
 operators. If the operator itself is one of `ops`, its operand must not
 contain `ops`.
 """
+function _throw_not_first_order(op, ops, self_name, ops_name, error_type)
+    self_name === nothing && (self_name = string(op))
+    ops_name === nothing && (ops_name = [string(o) for o in ops])
+    throw(error_type("$(self_name) must be first-order in $(ops_name)."))
+end
+
 function require_first_order(
         op::AbstractLinearOperator, ops...;
         self_name = nothing, ops_name = nothing,
@@ -142,9 +148,7 @@ function require_first_order(
     operand = operator_operand(op)
     if any(T -> isa(T, DataType) && isa(op, T), ops)
         if has_operand(operand, ops...)
-            self_name === nothing && (self_name = string(op))
-            ops_name === nothing && (ops_name = [string(o) for o in ops])
-            throw(error_type("$(self_name) must be first-order in $(ops_name)."))
+            _throw_not_first_order(op, ops, self_name, ops_name, error_type)
         end
     else
         require_first_order(
@@ -221,21 +225,24 @@ end
 """
     reinitialize(op::AbstractLinearOperator; kw...)
 
-Reinitialize with reinitialized operand. Keywords other than `out` are
-forwarded to the operand's `reinitialize`, while the full caller keyword list
-is forwarded to `new_operand` so `out` applies only to the rebuilt operator
-node without altering extension defaults or dropping custom keywords.
+Reinitialize with reinitialized operand. Keywords in `kw` are forwarded
+recursively to `reinitialize(operator_operand(op); kw...)` and to
+`new_operand(op, operand; kw...)`. Package-owned linear operators opt into
+suppressing `out` during operand recursion so a caller-supplied output buffer
+attaches only to the rebuilt node rather than aliasing intermediate buffers.
 Transparent wrappers such as `Convert` specialize `reinitialize` to delegate
 all keywords, including `out`, to the returned operand.
 """
 function reinitialize(op::AbstractLinearOperator; kw...)
-    operand = if haskey(kw, :out)
+    operand = if _suppress_operand_out(op) && haskey(kw, :out)
         reinitialize(operator_operand(op); (k => v for (k, v) in pairs(kw) if k !== :out)...)
     else
         reinitialize(operator_operand(op); kw...)
     end
     return new_operand(op, operand; kw...)
 end
+
+_suppress_operand_out(::AbstractLinearOperator) = false
 
 """
     split_op(op::AbstractLinearOperator, vars...)
@@ -2216,6 +2223,28 @@ const ExpandedLinearOperator = Union{
 }
 
 operator_operand(op::ExpandedLinearOperator) = op.operand
+
+function require_first_order(
+        op::ExpandedLinearOperator, ops...;
+        self_name = nothing, ops_name = nothing,
+        error_type = AssertionError
+    )
+    if any(T -> isa(T, DataType) && isa(op, T), ops)
+        if any(arg -> isa(arg, AbstractOperand) && has_operand(arg, ops...), op.args)
+            _throw_not_first_order(op, ops, self_name, ops_name, error_type)
+        end
+    else
+        for arg in op.args
+            if isa(arg, AbstractOperand)
+                require_first_order(
+                    arg, ops...;
+                    self_name = self_name, ops_name = ops_name, error_type = error_type
+                )
+            end
+        end
+    end
+    return nothing
+end
 
 function matrix_dependence(op::ExpandedLinearOperator, vars...)
     return mapreduce(a -> matrix_dependence(a, vars...), .|, op.args)
@@ -6198,6 +6227,25 @@ for T in [
         end
     end
 end
+
+const _PackageBufferedLinearOperator = Union{
+    FieldCopy, GridOperator, CoeffOperator, TimeDerivative,
+    Differentiate, Interpolate, Integrate, Average, Lift,
+    CartesianGradient, CartesianDivergence, CartesianCurl, CartesianLaplacian,
+    CartesianTrace, CartesianTransposeComponents, CartesianComponent,
+    DirectProductGradient, DirectProductDivergence, DirectProductCurl,
+    DirectProductLaplacian, DirectProductComponent,
+    SphericalTrace, PolarTrace, DirectProductTrace,
+    StandardTransposeComponents, SphericalTransposeComponents,
+    CartesianSkew, SpinSkew,
+    RadialComponent, AngularComponent, AzimuthalComponent,
+    MulCosine, PolarGradient, PolarDivergence, PolarLaplacian,
+    SphereEllProduct, SphereGradient, SphereDivergence, SphereLaplacian,
+    SphericalGradient, SphericalDivergence, SphericalCurl, SphericalLaplacian,
+    SphericalEllProduct,
+}
+
+_suppress_operand_out(::_PackageBufferedLinearOperator) = true
 
 # ============================================================================
 # Helper stubs for functions that may not yet exist

@@ -96,6 +96,22 @@ function Dedalus.new_operand(
     return KeywordLinearOperator(Any[operand], out, tag)
 end
 
+struct RequiredOutInnerOperator <: AbstractLinearOperator
+    args::Vector{Any}
+    out::Any
+end
+function Dedalus.new_operand(::RequiredOutInnerOperator, operand; out)
+    return RequiredOutInnerOperator(Any[operand], out)
+end
+
+struct RequiredOutOuterOperator <: AbstractLinearOperator
+    args::Vector{Any}
+    out::Any
+end
+function Dedalus.new_operand(::RequiredOutOuterOperator, operand; out)
+    return RequiredOutOuterOperator(Any[operand], out)
+end
+
 @testset "default operator_operand is args[1]" begin
     @test operator_operand(ArgsOnlyLinearOperator(Any[42])) === 42
 
@@ -225,6 +241,34 @@ end
         @test all(iszero, eqn["F"]["c"])
         @test coeff_matrix(eqn["L"], u, N) * cu ≈ coeffs(4 .* cos.(2 .* x))
     end
+
+    @testset "first-order validation" begin
+        @test Dedalus.require_first_order(grad, Dedalus.Differentiate) === nothing
+        @test_throws Dedalus.AssertionError Dedalus.require_first_order(
+            gradient(differentiate(u, c), cs), Dedalus.Differentiate
+        )
+        @test_throws Dedalus.AssertionError Dedalus.require_first_order(lap, Dedalus.Differentiate)
+        @test Dedalus.require_first_order(grad, Dedalus.CartesianGradient) === nothing
+        @test_throws Dedalus.AssertionError Dedalus.require_first_order(
+            gradient(grad, cs), Dedalus.CartesianGradient
+        )
+        @test Dedalus.require_first_order(gradient(dt(u), cs), Dedalus.TimeDerivative) === nothing
+        @test_throws Dedalus.UnsupportedEquationError Dedalus.require_first_order(
+            gradient(dt(dt(u)), cs), Dedalus.TimeDerivative;
+            error_type = Dedalus.UnsupportedEquationError,
+        )
+        custom_err = try
+            Dedalus.require_first_order(
+                gradient(differentiate(u, c), cs), Dedalus.Differentiate;
+                error_type = ArgumentError, self_name = "expr", ops_name = "spatial derivatives",
+            )
+            nothing
+        catch e
+            e
+        end
+        @test custom_err isa ArgumentError
+        @test occursin("expr must be first-order in spatial derivatives.", custom_err.msg)
+    end
 end
 
 @testset "coordinate lookup on constant field" begin
@@ -297,8 +341,23 @@ end
     )
     @test kw_nested.out === out
     @test kw_nested.tag === :requested
-    @test operator_operand(kw_nested).out === :automatic
+    @test operator_operand(kw_nested).out === out
     @test operator_operand(kw_nested).tag === :requested
+
+    req_nested = reinitialize(
+        RequiredOutOuterOperator(Any[RequiredOutInnerOperator(Any[u], nothing)], nothing);
+        out = out,
+    )
+    @test req_nested isa RequiredOutOuterOperator
+    @test req_nested.out === out
+    @test operator_operand(req_nested) isa RequiredOutInnerOperator
+    @test operator_operand(req_nested).out === out
+    @test operator_operand(operator_operand(req_nested)) === u
+
+    grad_deriv = reinitialize(gradient(differentiate(u, c), cs); out = out3)
+    @test grad_deriv isa Dedalus.CartesianGradient
+    @test grad_deriv.out === out3
+    @test Dedalus.operator_operand(grad_deriv).out !== out3
 
     out_ncc = Field(dist; bases = basis)
     op_ncc_out = reinitialize(differentiate(u, c); ncc = true, ncc_vars = [u], out = out_ncc)
