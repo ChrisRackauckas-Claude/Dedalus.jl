@@ -79,6 +79,23 @@ struct ArgsOnlyLinearOperator <: AbstractLinearOperator
 end
 Dedalus.new_operand(::ArgsOnlyLinearOperator, operand; kw...) = ArgsOnlyLinearOperator(Any[operand])
 
+struct PositionalLinearOperator <: AbstractLinearOperator
+    args::Vector{Any}
+end
+Dedalus.new_operand(::PositionalLinearOperator, operand) = PositionalLinearOperator(Any[operand])
+
+struct KeywordLinearOperator <: AbstractLinearOperator
+    args::Vector{Any}
+    out::Any
+    tag::Symbol
+end
+function Dedalus.new_operand(
+        ::KeywordLinearOperator, operand;
+        out = :automatic, tag = :default, kw...
+    )
+    return KeywordLinearOperator(Any[operand], out, tag)
+end
+
 @testset "default operator_operand is args[1]" begin
     @test operator_operand(ArgsOnlyLinearOperator(Any[42])) === 42
 
@@ -254,4 +271,49 @@ end
     op4 = reinitialize(differentiate(u, c); ncc = true, ncc_vars = [u])
     @test op4 isa Dedalus.Differentiate
     @test Dedalus.operator_operand(op4) === u
+
+    pos_op = PositionalLinearOperator(Any[u])
+    pos_rebuilt = reinitialize(pos_op)
+    @test pos_rebuilt isa PositionalLinearOperator
+    @test operator_operand(pos_rebuilt) === u
+
+    kw_op = KeywordLinearOperator(Any[u], :initial, :initial)
+    kw_plain = reinitialize(kw_op)
+    @test kw_plain.out === :automatic
+    @test kw_plain.tag === :default
+    @test operator_operand(kw_plain) === u
+
+    kw_tagged = reinitialize(kw_op; tag = :requested)
+    @test kw_tagged.out === :automatic
+    @test kw_tagged.tag === :requested
+
+    kw_explicit = reinitialize(kw_op; out = out, tag = :requested)
+    @test kw_explicit.out === out
+    @test kw_explicit.tag === :requested
+
+    kw_nested = reinitialize(
+        KeywordLinearOperator(Any[kw_op], :initial, :initial);
+        out = out, tag = :requested,
+    )
+    @test kw_nested.out === out
+    @test kw_nested.tag === :requested
+    @test operator_operand(kw_nested).out === :automatic
+    @test operator_operand(kw_nested).tag === :requested
+
+    out_ncc = Field(dist; bases = basis)
+    op_ncc_out = reinitialize(differentiate(u, c); ncc = true, ncc_vars = [u], out = out_ncc)
+    @test op_ncc_out isa Dedalus.Differentiate
+    @test op_ncc_out.out === out_ncc
+
+    other_basis = RealFourier(c, 10, (0, 2pi))
+    conv = Dedalus.Convert(differentiate(u, c), other_basis)
+    @test conv isa Dedalus.Convert
+    out_conv = Field(dist; bases = basis)
+    out_conv["g"] = fill(99.0, length(x))
+    op_conv = reinitialize(conv; out = out_conv)
+    @test op_conv isa Dedalus.Differentiate
+    @test op_conv.out === out_conv
+    res_conv = evaluate(op_conv)
+    @test res_conv === out_conv
+    @test res_conv["g"] ≈ cos.(x) atol = 1.0e-12
 end

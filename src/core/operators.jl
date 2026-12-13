@@ -219,14 +219,22 @@ function subproblem_matrix(op::AbstractLinearOperator, subproblem)
 end
 
 """
-    reinitialize(op::AbstractLinearOperator; out = nothing, kw...)
+    reinitialize(op::AbstractLinearOperator; kw...)
 
-Reinitialize with reinitialized operand. `out` sets the output buffer on the
-rebuilt operator node only; all other keywords are forwarded to the operand.
+Reinitialize with reinitialized operand. Keywords other than `out` are
+forwarded to the operand's `reinitialize`, while the full caller keyword list
+is forwarded to `new_operand` so `out` applies only to the rebuilt operator
+node without altering extension defaults or dropping custom keywords.
+Transparent wrappers such as `Convert` specialize `reinitialize` to delegate
+all keywords, including `out`, to the returned operand.
 """
-function reinitialize(op::AbstractLinearOperator; out = nothing, kw...)
-    operand = reinitialize(operator_operand(op); kw...)
-    return new_operand(op, operand; out = out)
+function reinitialize(op::AbstractLinearOperator; kw...)
+    operand = if haskey(kw, :out)
+        reinitialize(operator_operand(op); (k => v for (k, v) in pairs(kw) if k !== :out)...)
+    else
+        reinitialize(operator_operand(op); kw...)
+    end
+    return new_operand(op, operand; kw...)
 end
 
 """
@@ -447,7 +455,7 @@ function operate(op::FieldCopy, out)::Nothing
     return nothing
 end
 
-function new_operand(op::FieldCopy, operand; kw...)
+function new_operand(op::FieldCopy, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return FieldCopy(operand; kw...)
 end
 
@@ -614,7 +622,7 @@ function operate(op::GridOperator, out)::Nothing
     return nothing
 end
 
-function new_operand(op::GridOperator, operand; kw...)
+function new_operand(op::GridOperator, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return GridOperator(operand; kw...)
 end
 
@@ -667,7 +675,7 @@ function operate(op::CoeffOperator, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CoeffOperator, operand; kw...)
+function new_operand(op::CoeffOperator, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CoeffOperator(operand; kw...)
 end
 
@@ -711,7 +719,7 @@ function operate(::TimeDerivative, out)
     error("TimeDerivative should not be evaluated directly -- used symbolically by solvers")
 end
 
-function new_operand(op::TimeDerivative, operand; kw...)
+function new_operand(op::TimeDerivative, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return TimeDerivative(operand; kw...)
 end
 
@@ -827,6 +835,16 @@ function new_operand(op::Convert, operand; kw...)
 end
 
 """
+    reinitialize(op::Convert; kw...)
+
+Transparent wrapper: delegate reinitialization (including `out`) directly to
+the operand, matching `new_operand(::Convert, ...)`.
+"""
+function reinitialize(op::Convert; kw...)
+    return reinitialize(operator_operand(op); kw...)
+end
+
+"""
     convert_operand(arg, bases)
 
 Convert an operand to the specified output bases. Applies Convert iteratively
@@ -933,7 +951,7 @@ function operate(op::Differentiate, out)::Nothing
     return nothing
 end
 
-function new_operand(op::Differentiate, operand; kw...)
+function new_operand(op::Differentiate, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return Differentiate(operand, op.coord; kw...)
 end
 
@@ -1051,7 +1069,7 @@ function operate(op::Interpolate, out)::Nothing
     return nothing
 end
 
-function new_operand(op::Interpolate, operand; kw...)
+function new_operand(op::Interpolate, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return Interpolate(operand, op.coord, op.position; kw...)
 end
 
@@ -1151,7 +1169,7 @@ function operate(op::Integrate, out)::Nothing
     return nothing
 end
 
-function new_operand(op::Integrate, operand; kw...)
+function new_operand(op::Integrate, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return Integrate(operand, op.coord; kw...)
 end
 
@@ -1258,7 +1276,7 @@ function operate(op::Average, out)::Nothing
     return nothing
 end
 
-function new_operand(op::Average, operand; kw...)
+function new_operand(op::Average, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return Average(operand, op.coord; kw...)
 end
 
@@ -1368,7 +1386,7 @@ function operate(op::Lift, out)::Nothing
     return nothing
 end
 
-function new_operand(op::Lift, operand; kw...)
+function new_operand(op::Lift, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return Lift(operand, op.output_basis, op.n; kw...)
 end
 
@@ -1488,7 +1506,7 @@ function operate(op::CartesianGradient, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianGradient, operand; kw...)
+function new_operand(op::CartesianGradient, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianGradient(operand, op.coordsys; kw...)
 end
 
@@ -1556,7 +1574,7 @@ function operate(op::CartesianDivergence, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianDivergence, operand; kw...)
+function new_operand(op::CartesianDivergence, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianDivergence(operand; index = op.index, kw...)
 end
 
@@ -1632,7 +1650,7 @@ function operate(op::CartesianCurl, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianCurl, operand; kw...)
+function new_operand(op::CartesianCurl, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianCurl(operand; index = op.index, kw...)
 end
 
@@ -1689,7 +1707,7 @@ function operate(op::CartesianLaplacian, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianLaplacian, operand; kw...)
+function new_operand(op::CartesianLaplacian, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianLaplacian(operand, op.coordsys; kw...)
 end
 
@@ -1764,7 +1782,7 @@ function operate(op::CartesianTrace, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianTrace, operand; kw...)
+function new_operand(op::CartesianTrace, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianTrace(operand; kw...)
 end
 
@@ -1840,7 +1858,7 @@ function operate(op::CartesianTransposeComponents, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianTransposeComponents, operand; kw...)
+function new_operand(op::CartesianTransposeComponents, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianTransposeComponents(operand; indices = op.indices, kw...)
 end
 
@@ -1901,7 +1919,7 @@ function operate(op::CartesianComponent, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianComponent, operand; kw...)
+function new_operand(op::CartesianComponent, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianComponent(operand, op.index, op.comp; kw...)
 end
 
@@ -2003,7 +2021,7 @@ function operate(op::DirectProductGradient, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductGradient, operand; kw...)
+function new_operand(op::DirectProductGradient, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductGradient(operand, op.coordsys; kw...)
 end
 
@@ -2065,7 +2083,7 @@ function operate(op::DirectProductDivergence, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductDivergence, operand; kw...)
+function new_operand(op::DirectProductDivergence, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductDivergence(operand; index = op.index, kw...)
 end
 
@@ -2125,7 +2143,7 @@ function operate(op::DirectProductCurl, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductCurl, operand; kw...)
+function new_operand(op::DirectProductCurl, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductCurl(operand; index = op.index, kw...)
 end
 
@@ -2177,7 +2195,7 @@ function operate(op::DirectProductLaplacian, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductLaplacian, operand; kw...)
+function new_operand(op::DirectProductLaplacian, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductLaplacian(operand, op.coordsys; kw...)
 end
 
@@ -2258,7 +2276,7 @@ function operate(op::DirectProductComponent, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductComponent, operand; kw...)
+function new_operand(op::DirectProductComponent, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductComponent(operand, op.index, op.comp; kw...)
 end
 
@@ -3219,7 +3237,7 @@ function operate(op::SphericalTrace, out)::Nothing
     return nothing
 end
 
-function new_operand(op::SphericalTrace, operand; kw...)
+function new_operand(op::SphericalTrace, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalTrace(operand; kw...)
 end
 
@@ -3335,7 +3353,7 @@ function operate(op::PolarTrace, out)::Nothing
     return nothing
 end
 
-function new_operand(op::PolarTrace, operand; kw...)
+function new_operand(op::PolarTrace, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return PolarTrace(operand; kw...)
 end
 
@@ -3418,7 +3436,7 @@ function operate(op::DirectProductTrace, out)::Nothing
     return nothing
 end
 
-function new_operand(op::DirectProductTrace, operand; kw...)
+function new_operand(op::DirectProductTrace, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return DirectProductTrace(operand; kw...)
 end
 
@@ -3515,7 +3533,7 @@ function operate(op::StandardTransposeComponents, out)::Nothing
     return nothing
 end
 
-function new_operand(op::StandardTransposeComponents, operand; kw...)
+function new_operand(op::StandardTransposeComponents, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return StandardTransposeComponents(operand; indices = op.indices, kw...)
 end
 
@@ -3624,7 +3642,7 @@ function operate(op::SphericalTransposeComponents, out)::Nothing
     return nothing
 end
 
-function new_operand(op::SphericalTransposeComponents, operand; kw...)
+function new_operand(op::SphericalTransposeComponents, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalTransposeComponents(operand; indices = op.indices, kw...)
 end
 
@@ -3724,7 +3742,7 @@ function operate(op::CartesianSkew, out)::Nothing
     return nothing
 end
 
-function new_operand(op::CartesianSkew, operand; kw...)
+function new_operand(op::CartesianSkew, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return CartesianSkew(operand; index = op.index, kw...)
 end
 
@@ -3827,7 +3845,7 @@ function operate(op::SpinSkew, out)::Nothing
     return nothing
 end
 
-function new_operand(op::SpinSkew, operand; kw...)
+function new_operand(op::SpinSkew, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SpinSkew(operand; index = op.index, kw...)
 end
 
@@ -3984,7 +4002,7 @@ function operate(op::RadialComponent, out)::Nothing
     return nothing
 end
 
-function new_operand(op::RadialComponent, operand; kw...)
+function new_operand(op::RadialComponent, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return RadialComponent(operand; index = op.index, kw...)
 end
 
@@ -4126,7 +4144,7 @@ function operate(op::AngularComponent, out)::Nothing
     return nothing
 end
 
-function new_operand(op::AngularComponent, operand; kw...)
+function new_operand(op::AngularComponent, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return AngularComponent(operand; index = op.index, kw...)
 end
 
@@ -4234,7 +4252,7 @@ function operate(op::AzimuthalComponent, out)::Nothing
     return nothing
 end
 
-function new_operand(op::AzimuthalComponent, operand; kw...)
+function new_operand(op::AzimuthalComponent, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return AzimuthalComponent(operand; index = op.index, kw...)
 end
 
@@ -4352,7 +4370,7 @@ function spinindex_out(op::MulCosine, spinindex_in)
     return (spinindex_in,)
 end
 
-function new_operand(op::MulCosine, operand; kw...)
+function new_operand(op::MulCosine, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return MulCosine(operand, op.coordsys; kw...)
 end
 
@@ -4481,7 +4499,7 @@ function spinindex_out(op::PolarGradient, spinindex_in)
     return ((1, spinindex_in...), (2, spinindex_in...))
 end
 
-function new_operand(op::PolarGradient, operand; kw...)
+function new_operand(op::PolarGradient, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return PolarGradient(operand, op.coordsys; kw...)
 end
 
@@ -4605,7 +4623,7 @@ function spinindex_out(op::PolarDivergence, spinindex_in)
     end
 end
 
-function new_operand(op::PolarDivergence, operand; kw...)
+function new_operand(op::PolarDivergence, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return PolarDivergence(operand; index = op.index, kw...)
 end
 
@@ -4716,7 +4734,7 @@ function spinindex_out(op::PolarLaplacian, spinindex_in)
     return (spinindex_in,)
 end
 
-function new_operand(op::PolarLaplacian, operand; kw...)
+function new_operand(op::PolarLaplacian, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return PolarLaplacian(operand, op.coordsys; kw...)
 end
 
@@ -4863,7 +4881,7 @@ function spinindex_out(op::SphereEllProduct, spinindex_in)
     return (spinindex_in,)
 end
 
-function new_operand(op::SphereEllProduct, operand; kw...)
+function new_operand(op::SphereEllProduct, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphereEllProduct(operand, op.coordsys, op.ell_r_func; kw...)
 end
 
@@ -4977,7 +4995,7 @@ function symbol(
     return k_val ./ radius
 end
 
-function new_operand(op::SphereGradient, operand; kw...)
+function new_operand(op::SphereGradient, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphereGradient(operand, op.coordsys; kw...)
 end
 
@@ -5080,7 +5098,7 @@ function symbol(
     return k_val ./ radius
 end
 
-function new_operand(op::SphereDivergence, operand; kw...)
+function new_operand(op::SphereDivergence, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphereDivergence(operand; index = op.index, kw...)
 end
 
@@ -5178,7 +5196,7 @@ function symbol(
     return k_lap ./ (radius^2)
 end
 
-function new_operand(op::SphereLaplacian, operand; kw...)
+function new_operand(op::SphereLaplacian, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphereLaplacian(operand, op.coordsys; kw...)
 end
 
@@ -5552,7 +5570,7 @@ function enforce_conditions(op::SphericalGradient)
     end
 end
 
-function new_operand(op::SphericalGradient, operand; kw...)
+function new_operand(op::SphericalGradient, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalGradient(operand, op.coordsys; kw...)
 end
 
@@ -5679,7 +5697,7 @@ function enforce_conditions(op::SphericalDivergence)
     end
 end
 
-function new_operand(op::SphericalDivergence, operand; kw...)
+function new_operand(op::SphericalDivergence, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalDivergence(operand; index = op.index, kw...)
 end
 
@@ -5826,7 +5844,7 @@ function enforce_conditions(op::SphericalCurl)
     end
 end
 
-function new_operand(op::SphericalCurl, operand; kw...)
+function new_operand(op::SphericalCurl, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalCurl(operand; index = op.index, kw...)
 end
 
@@ -6050,7 +6068,7 @@ function enforce_conditions(op::SphericalLaplacian)
     end
 end
 
-function new_operand(op::SphericalLaplacian, operand; kw...)
+function new_operand(op::SphericalLaplacian, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalLaplacian(operand, op.coordsys; kw...)
 end
 
@@ -6155,7 +6173,7 @@ function enforce_conditions(op::SphericalEllProduct)
     end
 end
 
-function new_operand(op::SphericalEllProduct, operand; kw...)
+function new_operand(op::SphericalEllProduct, operand; ncc = nothing, ncc_vars = nothing, kw...)
     return SphericalEllProduct(operand, op.coordsys, op.ell_func; kw...)
 end
 
