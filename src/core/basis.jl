@@ -3773,6 +3773,49 @@ function _interpolation(b::AnnulusBasis, position)
     return result
 end
 
+function _gauss_legendre(N::Int)
+    N <= 0 && return Float64[], Float64[]
+    N == 1 && return [0.0], [2.0]
+    t = Vector{Float64}(undef, N)
+    w = Vector{Float64}(undef, N)
+    m = (N + 1) ÷ 2
+    for i in 1:m
+        x = cos(pi * (i - 0.25) / (N + 0.5))
+        for _ in 1:10
+            p0 = 1.0
+            p1 = x
+            for k in 2:N
+                p2 = ((2 * k - 1) * x * p1 - (k - 1) * p0) / k
+                p0 = p1
+                p1 = p2
+            end
+            one_m_x2 = (1.0 - x) * (1.0 + x)
+            dp = N * (p0 - x * p1) / one_m_x2
+            dx = p1 / dp
+            x -= dx
+            abs(dx) <= eps(Float64) * max(1.0, abs(x)) && break
+        end
+        p0 = 1.0
+        p1 = x
+        for k in 2:N
+            p2 = ((2 * k - 1) * x * p1 - (k - 1) * p0) / k
+            p0 = p1
+            p1 = p2
+        end
+        one_m_x2 = (1.0 - x) * (1.0 + x)
+        dp = N * (p0 - x * p1) / one_m_x2
+        t[N + 1 - i] = x
+        t[i] = -x
+        wi = 2.0 / (one_m_x2 * dp * dp)
+        w[i] = wi
+        w[N + 1 - i] = wi
+    end
+    if isodd(N)
+        t[m] = 0.0
+    end
+    return t, w
+end
+
 """
     polar_integration_vector(b::AnnulusBasis)
 
@@ -3782,9 +3825,9 @@ over the annulus.
 The radial factor `(r / dR)^(-k)` makes the integrand rational in `r`, with a
 pole at `r = 0` that approaches the interval as the inner radius shrinks.  In
 `s = log(r / r_inner)` the integrand `r^2 (r / dR)^(-k) Q_n` is entire, so
-Gauss-Legendre in `s` is doubled until successive rules agree to rounding.
-Relative radii computed with `log1p` and `expm1` keep the native coordinate
-accurate for thin annuli.
+Gauss-Legendre in `s` is doubled until successive rules agree to an
+order-dependent roundoff floor.  Relative radii computed with `log1p` and
+`expm1` keep the native coordinate accurate for thin annuli.
 """
 function polar_integration_vector(b::AnnulusBasis)
     cached = get(b._cache, :polar_integration_vector, nothing)
@@ -3795,21 +3838,28 @@ function polar_integration_vector(b::AnnulusBasis)
     r0 = b.radii[1]
     ds = log1p(b.dR / r0)
     function rule(N)
-        t, w = jacobi_quadrature(N, 0.0, 0.0)
+        t, w = _gauss_legendre(N)
         dr = r0 .* expm1.((ds / 2) .* (t .+ 1))
         r = r0 .+ dr
         z = (2 / b.dR) .* dr .- 1
         Qk = jacobi_polynomials(n, b.alpha[1] + b.k, b.alpha[2] + b.k, z)
         w_geom = (ds / 2) .* w .* r .^ 2 .* (r ./ b.dR) .^ (-b.k)
-        return (reshape(w_geom, 1, :) * transpose(Qk)) .* (2 * pi)
+        vals = (reshape(w_geom, 1, :) * transpose(Qk)) .* (2 * pi)
+        abs_sum = (reshape(abs.(w_geom), 1, :) * transpose(abs.(Qk))) .* (2 * pi)
+        return vals, abs_sum
     end
     N = 2 * b.shape[2]
-    result = rule(N)
+    N_max = max(2^14, 16 * b.shape[2])
+    result, _ = rule(N)
     while true
         N *= 2
-        N > 2^16 && error("annulus integration rule did not converge for $b")
-        refined = rule(N)
-        converged = maximum(abs, refined .- result) <= 1.0e-14 * maximum(abs, refined)
+        N > N_max && error("annulus integration rule did not converge for $b")
+        refined, abs_sum = rule(N)
+        roundoff = max(1.0e-14, 16 * (n + sqrt(Float64(N))) * eps(Float64))
+        converged = all(
+            abs(refined[j] - result[j]) <= max(1.0e-14 * abs(refined[j]), roundoff * abs_sum[j])
+                for j in eachindex(refined)
+        )
         result = refined
         converged && break
     end

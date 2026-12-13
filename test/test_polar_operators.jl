@@ -148,6 +148,29 @@ using LinearAlgebra: I
         end
     end
 
+    @testset "polar conversion rejects unsupported basis changes" begin
+        c = PolarCoordinates("phi", "r")
+        d = Distributor(c, Float64)
+        b_in = AnnulusBasis(c, (8, 8), Float64; radii = (0.5, 1.0), k = 0, alpha = (-0.5, -0.5))
+        b_alpha = AnnulusBasis(c, (8, 8), Float64; radii = (0.5, 1.0), k = 0, alpha = (0.25, 0.5))
+        f_alpha = Field(d; bases = (b_in,), dtype = Float64)
+        f_alpha["g"] = 1.0
+        @test_throws ArgumentError evaluate(Convert(f_alpha, b_alpha))
+        change_layout!(f_alpha, "c")
+        @test_throws ArgumentError evaluate(Convert(f_alpha, b_alpha))
+
+        b_k1 = AnnulusBasis(c, (8, 8), Float64; radii = (0.5, 1.0), k = 1, alpha = (-0.5, -0.5))
+        g_k1 = evaluate(Convert(f_alpha, b_k1))
+        @test isapprox(g_k1["g"], ones(size(g_k1["g"])); atol = 1.0e-12)
+
+        b_radii = AnnulusBasis(c, (8, 8), Float64; radii = (0.5, 2.0), k = 0, alpha = (-0.5, -0.5))
+        b_shape = AnnulusBasis(c, (8, 10), Float64; radii = (0.5, 1.0), k = 0, alpha = (-0.5, -0.5))
+        b_disk = DiskBasis(c, (8, 8), Float64; radius = 1.0, k = 0, alpha = -0.5)
+        for b_bad in (b_radii, b_shape, b_disk)
+            @test_throws ArgumentError evaluate(Convert(f_alpha, b_bad))
+        end
+    end
+
     @testset "polar conversion matrix powers $bname" for
         (bname, basis_fn) in [("disk", build_disk), ("annulus", build_annulus)]
         b = basis_fn(16, 8, 0, 1, Float64)[3]

@@ -219,9 +219,12 @@ end
 
 Reinitialize with reinitialized operand.
 """
-function reinitialize(op::AbstractLinearOperator; kw...)
-    operand = reinitialize(operator_operand(op); kw...)
-    return new_operand(op, operand)
+function reinitialize(op::AbstractLinearOperator; ncc = nothing, ncc_vars = nothing, kw...)
+    operand_kw = ncc === nothing ?
+        (ncc_vars === nothing ? (;) : (; ncc_vars)) :
+        (ncc_vars === nothing ? (; ncc) : (; ncc, ncc_vars))
+    operand = reinitialize(operator_operand(op); operand_kw...)
+    return new_operand(op, operand; kw...)
 end
 
 """
@@ -794,11 +797,39 @@ function enforce_conditions(op::Convert)
     end
 end
 
+function _check_polar_conversion(b_in, b_out; coeff_space::Bool = true)
+    same_family = typeof(b_in) === typeof(b_out)
+    same_geom = same_family && (
+        b_in isa AnnulusBasis ? b_in.radii == b_out.radii : b_in.radius == b_out.radius
+    )
+    same_shape = coeff_space ? b_in.shape == b_out.shape :
+        (b_in.shape[2] == b_out.shape[2] && (b_in.shape[1] == b_out.shape[1] || b_in.shape[1] == 1))
+    if !(
+            same_family &&
+                b_in.coordsys == b_out.coordsys &&
+                b_in.dtype === b_out.dtype &&
+                same_geom &&
+                b_in.alpha == b_out.alpha &&
+                same_shape
+        )
+        throw(
+            ArgumentError(
+                "unsupported polar conversion from $b_in to $b_out: bases must match in " *
+                    "family, coordinates, dtype, geometry, alpha, and shape"
+            )
+        )
+    end
+    return nothing
+end
+
 function operate(op::Convert, out)::Nothing
     arg = op.args[1]
     layout = arg.layout
     # Grid space: identity (copy data)
     if layout.grid_space[op.last_axis]
+        if op.input_basis isa PolarBasis && op.output_basis isa PolarBasis
+            _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = false)
+        end
         preset_layout!(out, layout)
         if length(out.data) > 0
             out.data .= arg.data
@@ -806,6 +837,7 @@ function operate(op::Convert, out)::Nothing
     else
         # Coefficient space: apply conversion matrix
         if op.input_basis isa PolarBasis && op.output_basis isa PolarBasis
+            _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = true)
             return _operate_polar_m!(op, out)
         end
         preset_layout!(out, layout)
@@ -823,6 +855,7 @@ spinindex_out(op::Convert, spinindex_in) = (spinindex_in,)
 
 function radial_matrix(op::Convert, spinindex_in, spinindex_out_val, m)
     spinindex_in == spinindex_out_val || error("Convert does not couple spin components")
+    _check_polar_conversion(op.input_basis, op.output_basis; coeff_space = true)
     radial_basis = op.input_basis
     spintotal_in = spintotal(radial_basis, op.operand.tensorsig, spinindex_in)
     dk = op.output_basis.k - radial_basis.k
@@ -1106,8 +1139,8 @@ end
 """
     _polar_azimuth_interpolation_vector(basis, dist, scale, position)
 
-Row vector evaluating the band-limited (`|m| <= mmax`) trigonometric
-interpolant of azimuthal grid values at angle `position`.
+Row vector evaluating the band-limited (`|m| <= min(mmax, (N - 1) ÷ 2)`)
+trigonometric interpolant of azimuthal grid values at angle `position`.
 """
 function _polar_azimuth_interpolation_vector(basis, dist, scale, position)
     cache_key = (:azimuth_interpolation_vector, dist, scale, position)
@@ -1115,8 +1148,9 @@ function _polar_azimuth_interpolation_vector(basis, dist, scale, position)
     cached !== nothing && return cached
     phi = basis.mmax == 0 ? [0.0] : vec(global_grid(basis.azimuth_basis, dist, scale))
     N = length(phi)
+    mmax = min(basis.mmax, (N - 1) ÷ 2)
     result = reshape(
-        [(1 + 2 * sum(cos(m * (position - p)) for m in 1:(basis.mmax); init = 0.0)) / N for p in phi],
+        [(1 + 2 * sum(cos(m * (position - p)) for m in 1:mmax; init = 0.0)) / N for p in phi],
         1, N
     )
     basis._cache[cache_key] = result

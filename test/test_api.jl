@@ -157,3 +157,20 @@ end
     backward!(plan, coeffs, destination, 3)
     @test norm(destination - samples) <= 1.0e-12
 end
+
+@testset "Linear operator reinitialize preserves output buffer" begin
+    c = Coordinate("x")
+    d = Distributor(c, Float64)
+    b = RealFourier(c, 8, (0.0, 2 * pi))
+    (x,) = local_grids(d, b)
+    f = Field(d; bases = (b,), dtype = Float64)
+    f["g"] = sin.(x)
+    dest = Field(d; bases = (b,), dtype = Float64)
+    dest["g"] = 11.0
+    out = evaluate(reinitialize(differentiate(f, c); out = dest))
+    @test out === dest
+    @test dest["g"] ≈ cos.(x) atol = 1.0e-12
+    out2 = evaluate(reinitialize(differentiate(differentiate(f, c), c); out = dest))
+    @test out2 === dest
+    @test dest["g"] ≈ -sin.(x) atol = 1.0e-12
+end

@@ -63,3 +63,23 @@ end
         end
     end
 end
+
+@testset "Coarse-grid fixed-azimuth interpolation" begin
+    @testset "$ctor T=$T Nphi=$Nphi" for
+        ctor in (DiskBasis, AnnulusBasis), T in (Float64, ComplexF64), Nphi in (16, 8)
+        c = PolarCoordinates("phi", "r")
+        d = Distributor(c, T)
+        b = ctor === DiskBasis ?
+            ctor(c, (Nphi, 8), T; radius = 1.0, dealias = (0.5, 1.0)) :
+            ctor(c, (Nphi, 8), T; radii = (0.5, 1.0), dealias = (0.5, 1.0))
+        phi, r = local_grids(d, b; scales = (0.5, 1.0))
+        f = Field(d; bases = (b,), dtype = T)
+        preset_scales!(f, (0.5, 1.0))
+        f["g"] = 2 .+ r .* cos.(phi)
+        @test evaluate(interpolate(f; phi = pi / 4))["g"] ≈ 2 .+ r .* cos(pi / 4) atol = 1.0e-12
+        if T === ComplexF64
+            f["g"] = 2 .+ r .* exp.(im .* phi)
+            @test evaluate(interpolate(f; phi = pi / 4))["g"] ≈ 2 .+ r .* exp(im * pi / 4) atol = 1.0e-12
+        end
+    end
+end

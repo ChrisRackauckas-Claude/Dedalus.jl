@@ -37,3 +37,25 @@ end
         @test f["g"] ≈ expected rtol = 1.0e-12
     end
 end
+
+@testset "High-order annulus integration with bounded workspace" begin
+    @testset "T=$T" for T in (Float64, ComplexF64)
+        c = PolarCoordinates("phi", "r")
+        d = Distributor(c, T)
+        b = AnnulusBasis(c, (8, 64), T; radii = (0.5, 1.0), k = 5)
+        f = Field(d; bases = (b,), dtype = T)
+        f["c"] .= 0
+        f["c"][1, 1] = one(T)
+        r0, r1 = b.radii
+        q0 = 1.0 / sqrt(Dedalus.jacobi_mass(b.alpha[1] + b.k, b.alpha[2] + b.k))
+        expected_int = 2 * pi * q0 * b.dR^b.k * (r1^(2 - b.k) - r0^(2 - b.k)) / (2 - b.k)
+        area = pi * b.dR * (r0 + r1)
+        @test only(evaluate(integrate(f, c))["g"]) ≈ expected_int rtol = 1.0e-12
+        @test only(evaluate(average(f, c))["g"]) ≈ expected_int / area rtol = 1.0e-12
+        delete!(b._cache, :polar_integration_vector)
+        alloc = @allocated row = Dedalus.polar_integration_vector(b)
+        @test length(row) == 64
+        @test row[1] ≈ expected_int rtol = 1.0e-12
+        @test alloc < 16 * 1024^2
+    end
+end
